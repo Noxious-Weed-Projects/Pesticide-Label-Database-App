@@ -468,4 +468,161 @@ public sealed class CoreTests : IDisposable
         await File.WriteAllTextAsync(Path.Combine(_dir, "products.json"), "{ not json");
         Assert.Equal(34, (await _library.LoadProductsAsync()).Count);
     }
+
+    // ---- Null where EPA or CDMS should have sent a list or a text ----
+
+    private const string PplsProductWithNulls = """
+        {"eparegno":null,"productname":null,"companyinfo":null,"formulations":[null],
+        "active_ingredients":null,"pdffiles":[null,{"pdffile":null}],"altbrandnames":null}
+        """;
+
+    private static void AssertHasNoNulls(PplsProduct? product)
+    {
+        Assert.NotNull(product);
+        Assert.Equal("", product.EpaRegNo);
+        Assert.Equal("", product.ProductName);
+        Assert.Empty(product.Companies);
+        Assert.Empty(product.Formulations);
+        Assert.Empty(product.ActiveIngredients);
+        Assert.Empty(product.AltBrandNames);
+        Assert.Equal("", Assert.Single(product.PdfFiles).FileName);
+        Assert.Empty(product.LabelsNewestFirst);
+    }
+
+    [Fact]
+    public async Task Nulls_in_a_ppls_product_answer_are_read_as_empty_live_and_from_the_saved_copy()
+    {
+        _handler.Json(PplsClient.ProductUri("1-1").AbsoluteUri, $$"""{"items":[null,{{PplsProductWithNulls}}]}""");
+
+        var live = await _library.GetProductAsync("1-1");
+        _handler.Offline = true;
+        var offline = await _library.GetProductAsync("1-1");
+        var saved = await _library.GetSavedProductAsync("1-1");
+
+        Assert.Null(live.Error);
+        AssertHasNoNulls(live.Product);
+        Assert.True(offline.FromSavedCopy);
+        AssertHasNoNulls(offline.Product);
+        AssertHasNoNulls(saved.Product);
+    }
+
+    [Fact]
+    public async Task A_ppls_answer_whose_item_list_is_null_means_no_such_product()
+    {
+        _handler.Json(PplsClient.ProductUri("1-1").AbsoluteUri, """{"items":null}""");
+
+        var lookup = await _library.GetProductAsync("1-1");
+
+        Assert.Null(lookup.Product);
+        Assert.Contains("no product registered", lookup.Error);
+    }
+
+    [Fact]
+    public async Task Ppls_details_saved_with_nulls_by_an_earlier_version_can_still_be_read()
+    {
+        await File.WriteAllTextAsync(Path.Combine(_dir, "ppls", "1-1.json"),
+            $$"""{"FetchedAt":"2026-01-05T08:00:00-06:00","Product":{{PplsProductWithNulls}}}""");
+
+        var saved = await _library.GetSavedProductAsync("1-1");
+
+        Assert.True(saved.FromSavedCopy);
+        AssertHasNoNulls(saved.Product);
+    }
+
+    [Fact]
+    public async Task Download_all_reports_a_product_whose_label_list_is_null_and_carries_on()
+    {
+        _handler.Json(PplsClient.ProductUri("1-1").AbsoluteUri, """{"items":[{"eparegno":"1-1","productname":"BAD","pdffiles":null}]}""");
+        _handler.Json(PplsClient.ProductUri("62719-519").AbsoluteUri, Milestone);
+        _handler.Bytes(PplsClient.LabelPdfUri("062719-00519-20210204.pdf").AbsoluteUri, Pdf);
+        List<CountyProduct> products = [new() { Name = "Bad", EpaRegNo = "1-1" }, new() { Name = "Milestone", EpaRegNo = "62719-519" }];
+
+        var summary = await _library.DownloadAllLatestAsync(products);
+
+        Assert.Equal(1, summary.Saved);
+        Assert.StartsWith("Bad:", Assert.Single(summary.Failed));
+    }
+
+    [Fact]
+    public async Task Search_skips_null_rows_and_rows_with_a_null_number_and_reads_a_null_name_as_empty()
+    {
+        _handler.Json(PplsClient.SearchUri("milestone").AbsoluteUri, """
+            {"items":[
+              null,
+              {"eparegno":null,"productname":"NO NUMBER","product_status":"Active"},
+              {"eparegno":"62719-519","productname":null,"product_status":"Active"}
+            ]}
+            """);
+        _handler.Json(PplsClient.SearchUri("nothing").AbsoluteUri, """{"items":null}""");
+
+        var hit = Assert.Single(await _client.SearchByNameAsync("milestone"));
+
+        Assert.Equal("62719-519", hit.EpaRegNo);
+        Assert.Equal("", hit.ProductName);
+        Assert.Empty(await _client.SearchByNameAsync("nothing"));
+    }
+
+    [Fact]
+    public async Task Nulls_in_cdms_answers_are_read_as_empty_live_and_from_the_saved_list()
+    {
+        _handler.Json(CdmsClient.SearchUri("Milestone").AbsoluteUri, """
+            {"Lst":[null,{"Id":7885,"Name":null,"EPA":"62719-519","Manufacturer":null,"IsUs":true,"IsCanada":false}]}
+            """);
+        _handler.Json(CdmsClient.DocumentListUri(7885).AbsoluteUri, """
+            {"ProductId":7885,"Lst":[
+            null,
+            {"FileName":"ld77N057.pdf","Description":null,"DocType":"Specimen Label","DocId":1,"LanguageCodes":[null,"en"]},
+            {"FileName":"mp77N004.pdf","Description":"SDS","DocType":"SDS","DocId":2,"LanguageCodes":null},
+            {"FileName":null,"Description":"no file","DocType":"SDS","DocId":3,"LanguageCodes":null}]}
+            """);
+        var product = new CountyProduct { Name = "Milestone", EpaRegNo = "62719-519" };
+
+        var live = await _library.FindSdsAsync(product);
+        product.CdmsProductId = live.Match!.Id;
+        _handler.Offline = true;
+        var offline = await _library.FindSdsAsync(product);
+        var saved = await _library.GetSavedSdsAsync(product);
+
+        Assert.Null(live.Error);
+        Assert.True(offline.FromSavedCopy);
+        Assert.NotNull(saved);
+        foreach (var lookup in new[] { live, offline, saved })
+        {
+            Assert.Equal("", lookup.Match?.Name);
+            Assert.Equal("en", Assert.Single(Assert.Single(lookup.Labels).LanguageCodes));
+            Assert.Empty(Assert.Single(lookup.Sheets).LanguageCodes);
+        }
+    }
+
+    [Fact]
+    public async Task Cdms_products_to_choose_from_are_listed_without_null_rows_or_null_names()
+    {
+        _handler.Json(CdmsClient.SearchUri("Milestone").AbsoluteUri, """
+            {"Lst":[null,{"Id":7885,"Name":null,"EPA":null,"IsUs":true,"IsCanada":false}]}
+            """);
+        _handler.Json(CdmsClient.SearchUri("Nothing").AbsoluteUri, """{"Lst":null}""");
+
+        var some = await _library.FindSdsAsync(new CountyProduct { Name = "Milestone" });
+        var none = await _library.FindSdsAsync(new CountyProduct { Name = "Nothing" });
+
+        Assert.Equal("", Assert.Single(some.Candidates).Name);
+        Assert.Null(none.Error);
+        Assert.Empty(none.Candidates);
+    }
+
+    [Fact]
+    public async Task A_cdms_list_saved_with_nulls_by_an_earlier_version_can_still_be_read()
+    {
+        await File.WriteAllTextAsync(Path.Combine(_dir, "cdms", "7885.json"), """
+            {"FetchedAt":"2026-01-05T08:00:00-06:00","Product":{"Id":7885,"Name":null,"IsUs":true,"IsCanada":false},
+            "Sheets":[null,{"FileName":"mp77N004.pdf","DocType":"SDS","DocId":2,"LanguageCodes":null}],"Labels":null}
+            """);
+
+        var saved = await _library.GetSavedSdsAsync(new CountyProduct { Name = "Milestone", CdmsProductId = 7885 });
+
+        Assert.NotNull(saved);
+        Assert.Equal("", saved.Match?.Name);
+        Assert.Empty(Assert.Single(saved.Sheets).LanguageCodes);
+        Assert.Empty(saved.Labels);
+    }
 }
