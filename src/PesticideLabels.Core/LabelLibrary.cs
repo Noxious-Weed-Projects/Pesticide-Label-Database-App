@@ -51,6 +51,7 @@ public sealed class LabelLibrary
         Directory.CreateDirectory(LabelsDir);
         Directory.CreateDirectory(CdmsDir);
         Directory.CreateDirectory(SdsDir);
+        RemoveCutOffDownloads();
     }
 
     private string ProductsFile => Path.Combine(_root, "products.json");
@@ -181,6 +182,21 @@ public sealed class LabelLibrary
     public Task<string> EnsureLabelAsync(string fileName, CancellationToken ct = default) =>
         EnsurePdfAsync(LabelPath(fileName), PplsClient.LabelPdfUri(fileName), "EPA returned something that is not a PDF for this label.", ct);
 
+    /// <summary>The largest label or Safety Data Sheet that is downloaded. A larger answer is refused.</summary>
+    public long MaxDocumentBytes { get; init; } = 50 * 1024 * 1024;
+
+    /// <summary>How long one document may take to download, from the request to its last byte.</summary>
+    public TimeSpan DownloadTimeout { get; init; } = TimeSpan.FromMinutes(5);
+
+    /// <summary>
+    /// How long a download that has run out of time is given to stop. An HTTP stack that reads with
+    /// blocking calls does not end a read that is already waiting when the download is cancelled.
+    /// </summary>
+    private static readonly TimeSpan StopGrace = TimeSpan.FromSeconds(5);
+
+    private const string TooLarge = "This document is too large to download.";
+    private const string TookTooLong = "The download took too long.";
+
     private async Task<string> EnsurePdfAsync(string path, Uri uri, string notPdfMessage, CancellationToken ct)
     {
         if (File.Exists(path))
@@ -189,15 +205,51 @@ public sealed class LabelLibrary
             return path;
         }
 
+        // HttpClient.Timeout stops at the response headers here, so the body gets a time limit of its own.
+        using var timeout = CancellationTokenSource.CreateLinkedTokenSource(ct);
+        timeout.CancelAfter(DownloadTimeout);
+        var download = DownloadPdfAsync(path, uri, notPdfMessage, timeout.Token);
+        try
+        {
+            return await download.WaitAsync(DownloadTimeout + StopGrace).ConfigureAwait(false);
+        }
+        catch (TimeoutException ex)
+        {
+            // Still waiting in a read that cancelling did not end. Staff are not kept waiting for it;
+            // it removes its partial file when the read does end.
+            _ = download.ContinueWith(static t => { _ = t.Exception; }, TaskContinuationOptions.OnlyOnFaulted);
+            throw new TaskCanceledException(TookTooLong, ex);
+        }
+        catch (OperationCanceledException ex) when (timeout.IsCancellationRequested && !ct.IsCancellationRequested)
+        {
+            throw new TaskCanceledException(TookTooLong, ex);
+        }
+    }
+
+    private async Task<string> DownloadPdfAsync(string path, Uri uri, string notPdfMessage, CancellationToken ct)
+    {
         var temp = path + ".part";
         try
         {
             using (var response = await _http.GetAsync(uri, HttpCompletionOption.ResponseHeadersRead, ct).ConfigureAwait(false))
             {
                 response.EnsureSuccessStatusCode();
+                if (response.Content.Headers.ContentLength > MaxDocumentBytes)
+                    throw new InvalidDataException(TooLarge);
+
                 await using var source = await response.Content.ReadAsStreamAsync(ct).ConfigureAwait(false);
                 await using var target = File.Create(temp);
-                await source.CopyToAsync(target, ct).ConfigureAwait(false);
+                var buffer = new byte[81920];
+                long total = 0;
+                int read;
+                while ((read = await source.ReadAsync(buffer, ct).ConfigureAwait(false)) > 0)
+                {
+                    // The length the server gave may be wrong or missing, so the bytes are counted as well.
+                    total += read;
+                    if (total > MaxDocumentBytes)
+                        throw new InvalidDataException(TooLarge);
+                    await target.WriteAsync(buffer.AsMemory(0, read), ct).ConfigureAwait(false);
+                }
             }
 
             if (!await LooksLikePdfAsync(temp, ct).ConfigureAwait(false))
@@ -210,6 +262,26 @@ public sealed class LabelLibrary
         {
             if (File.Exists(temp))
                 File.Delete(temp);
+        }
+    }
+
+    /// <summary>
+    /// Closing the app in the middle of a download leaves its partial file behind. Nothing is being
+    /// downloaded yet when the library is created, so every partial file found then is such a leftover.
+    /// </summary>
+    private void RemoveCutOffDownloads()
+    {
+        foreach (var folder in (string[])[LabelsDir, SdsDir])
+        {
+            try
+            {
+                foreach (var file in Directory.GetFiles(folder, "*.part"))
+                    File.Delete(file);
+            }
+            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+            {
+                // In use, or the folder cannot be read. What is left is looked at again at the next start.
+            }
         }
     }
 
@@ -415,7 +487,14 @@ public sealed class LabelLibrary
         try
         {
             await using var stream = File.OpenRead(file);
-            return await JsonSerializer.DeserializeAsync(stream, CoreJson.Default.CachedSds).ConfigureAwait(false);
+            var saved = await JsonSerializer.DeserializeAsync(stream, CoreJson.Default.CachedSds).ConfigureAwait(false);
+            if (saved is not null)
+            {
+                // A list saved before the limits existed can be of any length.
+                saved.Sheets = CdmsClient.Kept(saved.Sheets);
+                saved.Labels = CdmsClient.Kept(saved.Labels);
+            }
+            return saved;
         }
         catch (Exception ex) when (ex is JsonException or IOException)
         {
