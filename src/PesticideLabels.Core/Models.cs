@@ -38,13 +38,33 @@ public sealed class CountyProduct
     public bool HasRegNo => Source == LabelSource.Ppls && !string.IsNullOrWhiteSpace(EpaRegNo);
 }
 
-public sealed class PplsItems<T>
+/// <summary>
+/// EPA and CDMS can answer null where a list or a text is expected, and the JSON reader stores
+/// the null as sent. Every model read from their answers, or from the copies of them saved on the
+/// device, puts an empty value in its place once it has been read (<see cref="IJsonOnDeserialized"/>),
+/// so the rest of the app never meets a null list, a null entry in a list or a null name.
+/// </summary>
+internal static class JsonNulls
+{
+    /// <summary>The list without its null entries; an empty list when there is none.</summary>
+    public static List<T> Clean<T>(List<T>? list)
+    {
+        if (list is null)
+            return [];
+        list.RemoveAll(item => item is null);
+        return list;
+    }
+}
+
+public sealed class PplsItems<T> : IJsonOnDeserialized
 {
     [JsonPropertyName("items")] public List<T> Items { get; set; } = [];
+
+    void IJsonOnDeserialized.OnDeserialized() => Items = JsonNulls.Clean(Items);
 }
 
 /// <summary>One row from the PPLS product-name search.</summary>
-public sealed class PplsSearchHit
+public sealed class PplsSearchHit : IJsonOnDeserialized
 {
     [JsonPropertyName("eparegno")] public string EpaRegNo { get; set; } = "";
     [JsonPropertyName("productname")] public string ProductName { get; set; } = "";
@@ -53,10 +73,16 @@ public sealed class PplsSearchHit
     [JsonPropertyName("altrntbrndnames")] public string? AlternateBrandNames { get; set; }
 
     [JsonIgnore] public bool IsActive => string.Equals(ProductStatus, "Active", StringComparison.OrdinalIgnoreCase);
+
+    void IJsonOnDeserialized.OnDeserialized()
+    {
+        EpaRegNo ??= "";
+        ProductName ??= "";
+    }
 }
 
 /// <summary>Product details from PPLS for one EPA registration number.</summary>
-public sealed class PplsProduct
+public sealed class PplsProduct : IJsonOnDeserialized
 {
     [JsonPropertyName("eparegno")] public string EpaRegNo { get; set; } = "";
     [JsonPropertyName("productname")] public string ProductName { get; set; } = "";
@@ -78,6 +104,17 @@ public sealed class PplsProduct
     public IReadOnlyList<PplsLabelFile> LabelsNewestFirst =>
         [.. PdfFiles.Where(f => PplsClient.IsValidLabelFileName(f.FileName))
             .OrderByDescending(f => f.AcceptedDate ?? DateTime.MinValue)];
+
+    void IJsonOnDeserialized.OnDeserialized()
+    {
+        EpaRegNo ??= "";
+        ProductName ??= "";
+        Companies = JsonNulls.Clean(Companies);
+        Formulations = JsonNulls.Clean(Formulations);
+        ActiveIngredients = JsonNulls.Clean(ActiveIngredients);
+        PdfFiles = JsonNulls.Clean(PdfFiles);
+        AltBrandNames = JsonNulls.Clean(AltBrandNames);
+    }
 }
 
 public sealed class PplsCompany
@@ -103,10 +140,12 @@ public sealed class PplsActiveIngredient
     [JsonPropertyName("active_ing_percent")] public double? Percent { get; set; }
 }
 
-public sealed class PplsLabelFile
+public sealed class PplsLabelFile : IJsonOnDeserialized
 {
     [JsonPropertyName("pdffile")] public string FileName { get; set; } = "";
     [JsonPropertyName("pdffile_accepted_date")] public string? AcceptedDateText { get; set; }
+
+    void IJsonOnDeserialized.OnDeserialized() => FileName ??= "";
 
     /// <summary>Date EPA accepted this label, from the API text or the file name suffix.</summary>
     [JsonIgnore]
@@ -126,7 +165,7 @@ public sealed class PplsLabelFile
 }
 
 /// <summary>A CDMS product with its labels and Safety Data Sheets as saved on the device.</summary>
-public sealed class CachedSds
+public sealed class CachedSds : IJsonOnDeserialized
 {
     public DateTimeOffset FetchedAt { get; set; }
     public CdmsProduct? Product { get; set; }
@@ -134,6 +173,12 @@ public sealed class CachedSds
 
     /// <summary>Empty in lists saved before v0.2.0, until CDMS is next reached.</summary>
     public List<CdmsDocument> Labels { get; set; } = [];
+
+    void IJsonOnDeserialized.OnDeserialized()
+    {
+        Sheets = JsonNulls.Clean(Sheets);
+        Labels = JsonNulls.Clean(Labels);
+    }
 }
 
 /// <summary>PPLS details as saved on the device, with the time they were fetched.</summary>

@@ -21,6 +21,19 @@ public static class AppServices
     public static LabelLibrary Library => LazyLibrary.Value;
 
     /// <summary>
+    /// The cache folder for the page images the viewer draws from a saved PDF. An EPA label and a
+    /// CDMS document can have the same file name, so the folder the PDF is saved in ("labels" or
+    /// "sds") is part of the path, and the pages drawn from one are never shown for the other.
+    /// </summary>
+    public static string PagesFolder(string pdfPath)
+    {
+        var savedIn = Path.GetFileName(Path.GetDirectoryName(pdfPath));
+        if (string.IsNullOrEmpty(savedIn))
+            throw new ArgumentException("The PDF is not in one of the library's folders.", nameof(pdfPath));
+        return Path.Combine(FileSystem.CacheDirectory, "pages", savedIn, Path.GetFileNameWithoutExtension(pdfPath));
+    }
+
+    /// <summary>
     /// Frees storage on a tablet or phone: deletes the saved labels and Safety Data Sheets nobody
     /// has opened for a week, and the page images drawn for the viewer from them.
     /// </summary>
@@ -34,11 +47,27 @@ public static class AppServices
             var pages = Path.Combine(FileSystem.CacheDirectory, "pages");
             if (!Directory.Exists(pages))
                 return;
-            foreach (var folder in Directory.EnumerateDirectories(pages))
+            foreach (var savedIn in Directory.EnumerateDirectories(pages))
             {
-                var pdf = Path.GetFileName(folder) + ".pdf";
-                if (!Library.IsLabelSaved(pdf) && !Library.IsSdsSaved(pdf))
-                    Directory.Delete(folder, recursive: true);
+                // One folder for each folder PDFs are saved in; see PagesFolder.
+                Func<string, bool>? isSaved = Path.GetFileName(savedIn) switch
+                {
+                    "labels" => Library.IsLabelSaved,
+                    "sds" => Library.IsSdsSaved,
+                    _ => null,
+                };
+                if (isSaved is null)
+                {
+                    // Drawn by an earlier version, which kept the pages of EPA labels and CDMS
+                    // documents together, so nothing says which of the two these pages show.
+                    Directory.Delete(savedIn, recursive: true);
+                    continue;
+                }
+                foreach (var folder in Directory.EnumerateDirectories(savedIn))
+                {
+                    if (!isSaved(Path.GetFileName(folder) + ".pdf"))
+                        Directory.Delete(folder, recursive: true);
+                }
             }
         }
         catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)

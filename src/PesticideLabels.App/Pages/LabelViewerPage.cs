@@ -7,6 +7,10 @@ public sealed class LabelViewerPage : ContentPage
     private readonly WebView _web = new();
     private readonly Label _status = new() { Padding = 16, TextColor = Palette.Muted, IsVisible = false };
     private bool _loaded;
+#if ANDROID
+    private bool _showing;
+    private CancellationTokenSource? _drawing;
+#endif
 
     public LabelViewerPage(string pdfPath, string title)
     {
@@ -30,6 +34,9 @@ public sealed class LabelViewerPage : ContentPage
     protected override async void OnAppearing()
     {
         base.OnAppearing();
+#if ANDROID
+        _showing = true;
+#endif
         if (_loaded)
             return;
         _loaded = true;
@@ -40,8 +47,32 @@ public sealed class LabelViewerPage : ContentPage
             _status.IsVisible = true;
             _status.Text = "Preparing the label…";
             var progress = new Progress<(int Page, int Total)>(p => _status.Text = $"Preparing page {p.Page} of {p.Total}…");
-            var folder = Path.Combine(FileSystem.CacheDirectory, "pages", Path.GetFileNameWithoutExtension(_pdfPath));
-            var index = await Task.Run(() => PdfPages.Render(_pdfPath, folder, progress));
+            var folder = AppServices.PagesFolder(_pdfPath);
+            string index;
+            while (true)
+            {
+                // Leaving the viewer stops the drawing (see OnDisappearing), so it does not carry on unseen.
+                using var drawing = new CancellationTokenSource();
+                _drawing = drawing;
+                try
+                {
+                    index = await Task.Run(() => PdfPages.Render(_pdfPath, folder, progress, drawing.Token));
+                    break;
+                }
+                catch (OperationCanceledException) when (drawing.IsCancellationRequested)
+                {
+                    // The viewer may be showing again before the drawing has stopped: start again now.
+                    if (_showing)
+                        continue;
+                    // Otherwise start again the next time it is shown.
+                    _loaded = false;
+                    return;
+                }
+                finally
+                {
+                    _drawing = null;
+                }
+            }
             _status.IsVisible = false;
             _web.Source = new UrlWebViewSource { Url = "file://" + index };
 #else
@@ -57,6 +88,15 @@ public sealed class LabelViewerPage : ContentPage
             _status.Text = $"This label could not be displayed ({ex.Message}). Try \"Open / print\". {PaperCopy.OnFailure}";
         }
     }
+
+#if ANDROID
+    protected override void OnDisappearing()
+    {
+        base.OnDisappearing();
+        _showing = false;
+        _drawing?.Cancel();
+    }
+#endif
 
     private async Task OpenExternallyAsync()
     {

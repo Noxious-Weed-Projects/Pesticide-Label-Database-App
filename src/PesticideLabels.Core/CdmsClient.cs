@@ -5,7 +5,7 @@ using System.Text.RegularExpressions;
 namespace PesticideLabels.Core;
 
 /// <summary>One product in the CDMS Label Database.</summary>
-public sealed class CdmsProduct
+public sealed class CdmsProduct : IJsonOnDeserialized
 {
     public int Id { get; set; }
     public string Name { get; set; } = "";
@@ -17,10 +17,12 @@ public sealed class CdmsProduct
     public string? CommonName { get; set; }
     public bool IsUs { get; set; }
     public bool IsCanada { get; set; }
+
+    void IJsonOnDeserialized.OnDeserialized() => Name ??= "";
 }
 
 /// <summary>One document CDMS holds for a product: a label, a supplemental label or a Safety Data Sheet.</summary>
-public sealed class CdmsDocument
+public sealed class CdmsDocument : IJsonOnDeserialized
 {
     public string FileName { get; set; } = "";
     public string? Description { get; set; }
@@ -45,11 +47,19 @@ public sealed class CdmsDocument
     public bool IsMainLabel =>
         IsLabel && DocType?.Trim() is { } type
         && (type.StartsWith("Specimen", StringComparison.OrdinalIgnoreCase) || type.Equals("Label", StringComparison.OrdinalIgnoreCase));
+
+    void IJsonOnDeserialized.OnDeserialized()
+    {
+        FileName ??= "";
+        LanguageCodes = JsonNulls.Clean(LanguageCodes);
+    }
 }
 
-public sealed class CdmsList<T>
+public sealed class CdmsList<T> : IJsonOnDeserialized
 {
     public List<T> Lst { get; set; } = [];
+
+    void IJsonOnDeserialized.OnDeserialized() => Lst = JsonNulls.Clean(Lst);
 }
 
 /// <summary>

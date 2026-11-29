@@ -10,8 +10,17 @@ public static class PdfPages
 {
     private const int PageWidthPixels = 1600;
 
-    /// <summary>Returns the path of the web page, rendering the PDF first unless that was already done.</summary>
-    public static string Render(string pdfPath, string outputFolder, IProgress<(int Page, int Total)>? progress = null)
+    // The PDF was downloaded, so the number of pages and their shape are not taken on trust:
+    // every page becomes an image file, and nothing else limits how many there are or how large.
+    private const int MaxPages = 500;
+    private const int MaxPageHeightPixels = 4 * PageWidthPixels;
+
+    /// <summary>
+    /// Returns the path of the web page, rendering the PDF first unless that was already done.
+    /// A PDF with more than <see cref="MaxPages"/> pages is refused before any page is drawn,
+    /// and cancelling <paramref name="ct"/> stops the rendering before the next page.
+    /// </summary>
+    public static string Render(string pdfPath, string outputFolder, IProgress<(int Page, int Total)>? progress = null, CancellationToken ct = default)
     {
         var index = System.IO.Path.Combine(outputFolder, "index.html");
         if (File.Exists(index))
@@ -33,12 +42,19 @@ public static class PdfPages
             "</head><body>");
 
         var total = renderer.PageCount;
+        if (total > MaxPages)
+            throw new InvalidDataException($"It has {total} pages, and at most {MaxPages} can be shown here.");
         for (var i = 0; i < total; i++)
         {
+            ct.ThrowIfCancellationRequested();
             progress?.Report((i + 1, total));
             using var page = renderer.OpenPage(i) ?? throw new IOException($"Page {i + 1} could not be read.");
-            var height = Math.Max(1, (int)Math.Round((double)PageWidthPixels * page.Height / Math.Max(1, page.Width)));
-            using var bitmap = Bitmap.CreateBitmap(PageWidthPixels, height, Bitmap.Config.Argb8888!)
+            // A page so tall that its image would pass the height limit is drawn narrower instead, in the same proportions.
+            var fullHeight = (double)PageWidthPixels * page.Height / Math.Max(1, page.Width);
+            var shrink = fullHeight > MaxPageHeightPixels ? MaxPageHeightPixels / fullHeight : 1;
+            var width = Math.Max(1, (int)Math.Round(PageWidthPixels * shrink));
+            var height = Math.Max(1, (int)Math.Round(fullHeight * shrink));
+            using var bitmap = Bitmap.CreateBitmap(width, height, Bitmap.Config.Argb8888!)
                 ?? throw new IOException("Not enough memory to draw the label.");
             bitmap.EraseColor(Android.Graphics.Color.White);
             page.Render(bitmap, null, null, PdfRenderMode.ForDisplay);
@@ -49,7 +65,7 @@ public static class PdfPages
                 bitmap.Compress(Bitmap.CompressFormat.Jpeg!, 88, stream);
             bitmap.Recycle();
 
-            html.Append("<img src=\"").Append(name).Append("\" width=\"").Append(PageWidthPixels)
+            html.Append("<img src=\"").Append(name).Append("\" width=\"").Append(width)
                 .Append("\" height=\"").Append(height).Append("\" alt=\"Label page ").Append(i + 1).Append("\">");
         }
 
