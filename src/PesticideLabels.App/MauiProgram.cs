@@ -16,6 +16,10 @@ public static class MauiProgram
             });
 
 #if ANDROID
+        // "Open / print" gives another app a copy of the label. Keep that copy in the app's private
+        // cache: the default is the external cache, which other apps can write to on Android 7 to 10.
+        Microsoft.Maui.Storage.FileProvider.TemporaryLocation = Microsoft.Maui.Storage.FileProviderLocation.Internal;
+
         // The label viewer shows pages saved in the app's own cache folder and needs pinch zoom.
         Microsoft.Maui.Handlers.WebViewHandler.Mapper.AppendToMapping("LabelViewer", (handler, _) =>
         {

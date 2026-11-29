@@ -214,6 +214,10 @@ public sealed class ProductDetailPage : ContentPage
 
     private const string PaperSds = "Use the paper label and SDS from the supplier.";
     private const int CandidatesShown = 12;
+    private const int CdmsDocumentsShownAtFirst = 25;
+
+    /// <summary>The groups of CDMS documents staff asked to see in full, by the name on the button that shows the rest.</summary>
+    private readonly HashSet<string> _cdmsGroupsShownInFull = [];
 
     private async Task LoadSdsAsync(int version)
     {
@@ -287,8 +291,9 @@ public sealed class ProductDetailPage : ContentPage
             _sds.Add(SubHeading("Manufacturer's label"));
             if (main.Count == 0 && lookup.Error is null)
                 _sds.Add(Notice("No label on CDMS", $"CDMS lists this product but has no label for it. {PaperCopy.OnFailure}", warning: true));
-            for (var i = 0; i < main.Count; i++)
-                _sds.Add(CdmsButton(main[i], "Label", filled: i == 0 && !_product!.HasRegNo));
+            AddCdmsButtons(main, "label(s)",
+                (label, i) => CdmsButton(label, "Label", filled: i == 0 && !_product!.HasRegNo),
+                () => RenderSds(lookup, working));
             if (supplemental.Count > 0 && !_showSupplemental)
             {
                 var more = new Button
@@ -307,15 +312,17 @@ public sealed class ProductDetailPage : ContentPage
             }
             else
             {
-                foreach (var document in supplemental)
-                    _sds.Add(CdmsButton(document, string.IsNullOrWhiteSpace(document.DocType) ? "Label document" : document.DocType.Trim(), filled: false));
+                AddCdmsButtons(supplemental, "supplemental label document(s)",
+                    (document, _) => CdmsButton(document, string.IsNullOrWhiteSpace(document.DocType) ? "Label document" : document.DocType.Trim(), filled: false),
+                    () => RenderSds(lookup, working));
             }
 
             _sds.Add(SubHeading("Safety Data Sheet"));
             if (lookup.Sheets.Count == 0 && lookup.Error is null)
                 _sds.Add(Notice("No Safety Data Sheet on CDMS", $"CDMS lists this product but has no Safety Data Sheet for it. {PaperSds}", warning: true));
-            foreach (var sheet in lookup.Sheets)
-                _sds.Add(CdmsButton(sheet, "Safety Data Sheet", filled: false));
+            AddCdmsButtons(lookup.Sheets, "Safety Data Sheet(s)",
+                (sheet, _) => CdmsButton(sheet, "Safety Data Sheet", filled: false),
+                () => RenderSds(lookup, working));
 
             var other = new Button { Text = "Not the product on your container? Choose another", HorizontalOptions = LayoutOptions.Start, BackgroundColor = Colors.Transparent, TextColor = Palette.Green };
             other.Clicked += async (_, _) => await ChooseAnotherSdsProductAsync();
@@ -396,6 +403,34 @@ public sealed class ProductDetailPage : ContentPage
 
     private static Label SubHeading(string text) =>
         new() { Text = text, FontSize = 17, FontFamily = "OpenSansSemibold", Margin = new Thickness(0, 6, 0, 0) };
+
+    /// <summary>
+    /// Adds the buttons of one group of CDMS documents: the first <see cref="CdmsDocumentsShownAtFirst"/>,
+    /// and the rest once staff ask for them, so that a long list does not fill the page with buttons.
+    /// <paramref name="what"/> names the group on the button that shows the rest.
+    /// </summary>
+    private void AddCdmsButtons(IReadOnlyList<CdmsDocument> documents, string what, Func<CdmsDocument, int, Button> button, Action renderAgain)
+    {
+        var shown = _cdmsGroupsShownInFull.Contains(what) ? documents.Count : Math.Min(documents.Count, CdmsDocumentsShownAtFirst);
+        for (var i = 0; i < shown; i++)
+            _sds.Add(button(documents[i], i));
+        if (shown == documents.Count)
+            return;
+
+        var more = new Button
+        {
+            Text = $"Show {documents.Count - shown} more {what}",
+            HorizontalOptions = LayoutOptions.Start,
+            BackgroundColor = Colors.Transparent,
+            TextColor = Palette.Green,
+        };
+        more.Clicked += (_, _) =>
+        {
+            _cdmsGroupsShownInFull.Add(what);
+            renderAgain();
+        };
+        _sds.Add(more);
+    }
 
     /// <summary>A button that opens one CDMS document; <paramref name="kind"/> says what it is.</summary>
     private Button CdmsButton(CdmsDocument sheet, string kind, bool filled)

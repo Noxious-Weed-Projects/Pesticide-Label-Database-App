@@ -1,3 +1,4 @@
+using System.Diagnostics.CodeAnalysis;
 using System.Text.Json;
 using System.Text.Json.Serialization;
 using System.Text.RegularExpressions;
@@ -144,11 +145,103 @@ public sealed partial class CdmsClient(HttpClient http)
         return [.. (result?.Lst ?? []).Where(p => p.Id > 0).OrderByDescending(p => p.IsUs)];
     }
 
-    /// <summary>Every document CDMS holds for a product.</summary>
+    /// <summary>The largest document list read from CDMS, in bytes. A product's real list is a few kilobytes.</summary>
+    public const int MaxAnswerBytes = 256 * 1024;
+
+    /// <summary>The most documents kept from one list.</summary>
+    public const int MaxDocuments = 200;
+
+    /// <summary>The longest file name, description, document type or language code kept, in characters.</summary>
+    public const int MaxTextLength = 300;
+
+    /// <summary>The most language codes kept for one document.</summary>
+    public const int MaxLanguageCodes = 8;
+
+    /// <summary>
+    /// The documents CDMS holds for a product, within the limits of <see cref="Kept"/>. The whole answer,
+    /// headers and body, has to arrive within the client's timeout and be no larger than
+    /// <see cref="MaxAnswerBytes"/>. An answer that does not is a failed request, like one that cannot be read.
+    /// </summary>
+    /// <exception cref="TaskCanceledException">The answer did not arrive in time.</exception>
+    /// <exception cref="IOException">The answer is larger than <see cref="MaxAnswerBytes"/>.</exception>
     public async Task<IReadOnlyList<CdmsDocument>> GetDocumentsAsync(int productId, CancellationToken ct = default)
     {
-        await using var stream = await http.GetStreamAsync(DocumentListUri(productId), ct).ConfigureAwait(false);
-        var result = await JsonSerializer.DeserializeAsync(stream, CoreJson.Default.CdmsListCdmsDocument, ct).ConfigureAwait(false);
-        return result?.Lst ?? [];
+        // One byte more than is accepted, to tell an answer of exactly the limit from a longer one.
+        var answer = new byte[MaxAnswerBytes + 1];
+        int length;
+        using var deadline = CancellationTokenSource.CreateLinkedTokenSource(ct);
+        deadline.CancelAfter(http.Timeout);
+        try
+        {
+            using var response = await http.GetAsync(DocumentListUri(productId), HttpCompletionOption.ResponseHeadersRead, deadline.Token).ConfigureAwait(false);
+            response.EnsureSuccessStatusCode();
+            await using var stream = await response.Content.ReadAsStreamAsync(deadline.Token).ConfigureAwait(false);
+            length = await stream.ReadAtLeastAsync(answer, answer.Length, throwOnEndOfStream: false, deadline.Token).ConfigureAwait(false);
+        }
+        catch (OperationCanceledException ex) when (deadline.IsCancellationRequested && !ct.IsCancellationRequested)
+        {
+            // Reported the way HttpClient reports its own timeout, which callers already treat as a failed request.
+            throw new TaskCanceledException("CDMS took too long to send its document list.", new TimeoutException(ex.Message, ex));
+        }
+        if (length > MaxAnswerBytes)
+            throw new IOException("CDMS's document list is too large to read.");
+
+        using var json = new MemoryStream(answer, 0, length, writable: false);
+        var result = await JsonSerializer.DeserializeAsync(json, CoreJson.Default.CdmsListCdmsDocument, ct).ConfigureAwait(false);
+        return Kept(result?.Lst ?? []);
+    }
+
+    /// <summary>
+    /// What is kept of a document list, from CDMS or from a saved file, so that a list of any length or
+    /// with texts of any length cannot fill the device's storage or the product page: the first
+    /// <see cref="MaxDocuments"/> entries, each with at most <see cref="MaxLanguageCodes"/> language codes
+    /// and with its description, document type and language codes cut to <see cref="MaxTextLength"/>
+    /// characters. An entry whose file name is longer than that is left out, since a shortened name would
+    /// be another document's. The entries are changed in place; a list within the limits keeps every
+    /// entry as it was.
+    /// </summary>
+    [return: NotNullIfNotNull(nameof(documents))]
+    public static List<CdmsDocument>? Kept(IEnumerable<CdmsDocument>? documents)
+    {
+        // System.Text.Json stores a JSON null whatever the declared type, so the list, an entry, a text
+        // and a language list can each be null. A null is over no limit and is passed on as it came.
+        if (documents is null)
+            return null;
+        var kept = new List<CdmsDocument>();
+        foreach (var document in documents.Take(MaxDocuments))
+        {
+            if (Limit(document))
+                kept.Add(document);
+        }
+        return kept;
+    }
+
+    /// <summary>Applies the limits to one entry. False when the entry is to be left out.</summary>
+    private static bool Limit(CdmsDocument? document)
+    {
+        if (document is null)
+            return true;
+        if (document.FileName is { Length: > MaxTextLength })
+            return false;
+        document.Description = Cut(document.Description);
+        document.DocType = Cut(document.DocType);
+        if (document.LanguageCodes is { } codes)
+        {
+            if (codes.Count > MaxLanguageCodes)
+                codes.RemoveRange(MaxLanguageCodes, codes.Count - MaxLanguageCodes);
+            for (var i = 0; i < codes.Count; i++)
+                codes[i] = Cut(codes[i]);
+        }
+        return true;
+    }
+
+    [return: NotNullIfNotNull(nameof(text))]
+    private static string? Cut(string? text)
+    {
+        if (text is null || text.Length <= MaxTextLength)
+            return text;
+        // Not between the two halves of a character that takes two.
+        var length = char.IsHighSurrogate(text[MaxTextLength - 1]) ? MaxTextLength - 1 : MaxTextLength;
+        return text[..length];
     }
 }
