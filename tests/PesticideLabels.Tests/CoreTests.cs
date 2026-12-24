@@ -170,6 +170,8 @@ public sealed class CoreTests : IDisposable
         // What v0.2.0 would have saved: no Cornbelt, and no numbers for these products.
         var old = SeedProducts.Create();
         old.RemoveAll(p => p.Name == "Cornbelt 4 Lb. Amine");
+        // A list saved before v0.2.3 does not say which numbers came with the app.
+        old.ForEach(p => p.ListedRegNo = null);
         foreach (var name in new[] { "Alligare 2,4-D", "AquaNeat", "Drexel Diuron 4L", "Loveland MAD DOG", "Loveland Rifle" })
             old.Single(p => p.Name == name).EpaRegNo = null;
         // Staff edits made on the device must survive.
@@ -194,6 +196,7 @@ public sealed class CoreTests : IDisposable
     {
         // v0.2.1 had Cornbelt on the list with no number.
         var old = SeedProducts.Create();
+        old.ForEach(p => p.ListedRegNo = null);
         old.Single(p => p.Name == "Cornbelt 4 Lb. Amine").EpaRegNo = null;
         await _library.SaveProductsAsync(old);
 
@@ -212,6 +215,7 @@ public sealed class CoreTests : IDisposable
     [InlineData("62719", false)]
     [InlineData("../62719-519", false)]
     [InlineData("", false)]
+    [InlineData("062719-00519", true)]
     public void Registration_numbers_are_validated(string text, bool valid) =>
         Assert.Equal(valid, PplsClient.TryNormalizeRegNo(text, out _));
 
@@ -388,7 +392,7 @@ public sealed class CoreTests : IDisposable
         {
             Content = answers++ == 0 ? new StreamContent(new FakeBody(stalls: true)) : new ByteArrayContent(Pdf),
         };
-        var library = new LabelLibrary(_dir, _client, new HttpClient(_handler)) { DownloadTimeout = TimeSpan.FromMilliseconds(500) };
+        var library = new LabelLibrary(_dir, _client, new HttpClient(_handler)) { DownloadStallTimeout = TimeSpan.FromMilliseconds(500) };
         List<CountyProduct> products =
         [
             new() { Name = "Stalled", EpaRegNo = "62719-519" },
@@ -398,7 +402,7 @@ public sealed class CoreTests : IDisposable
         var summary = await library.DownloadAllLatestAsync(products);
 
         Assert.Equal(1, summary.Saved);
-        Assert.Equal("Stalled: EPA's server took too long to answer.", Assert.Single(summary.Failed));
+        Assert.Equal("Stalled: The download stopped arriving or took too long. Try again where the connection is better.", Assert.Single(summary.Failed));
         Assert.Equal(library.LabelPath(file), Assert.Single(Directory.GetFiles(Path.Combine(_dir, "labels"))));
     }
 
@@ -409,11 +413,11 @@ public sealed class CoreTests : IDisposable
         var folder = Path.Combine(_dir, "sds");
         var body = new FakeBody(stalls: true, stopsWhenCancelled: false);
         _handler.Routes[CdmsClient.DocumentUri(file).AbsoluteUri] = () => new HttpResponseMessage(HttpStatusCode.OK) { Content = new StreamContent(body) };
-        var library = new LabelLibrary(_dir, _client, new HttpClient(_handler)) { DownloadTimeout = TimeSpan.FromMilliseconds(100) };
+        var library = new LabelLibrary(_dir, _client, new HttpClient(_handler)) { DownloadStallTimeout = TimeSpan.FromMilliseconds(100) };
 
         var ex = await Assert.ThrowsAsync<TaskCanceledException>(() => library.EnsureSdsAsync(file));
 
-        Assert.Equal("CDMS's server took too long to answer.", LabelLibrary.Describe(ex, LabelLibrary.Cdms));
+        Assert.Equal("The download stopped arriving or took too long. Try again where the connection is better.", LabelLibrary.Describe(ex, LabelLibrary.Cdms));
         Assert.False(library.IsSdsSaved(file));
 
         // When the read does end, the download that was left behind removes its partial file.
@@ -1152,4 +1156,459 @@ public sealed class CoreTests : IDisposable
         Assert.Empty(Assert.Single(saved.Sheets).LanguageCodes);
         Assert.Empty(saved.Labels);
     }
+
+    // ---- Fixes from the December 2026 reviews ----
+
+    [Theory]
+    [InlineData("062719-00519", "62719-519")]
+    [InlineData("066222-00141-081927", "66222-141-81927")]
+    [InlineData("62719\u2013519", "62719-519")]
+    [InlineData("62719\u2011519", "62719-519")]
+    [InlineData("62719\u2212519", "62719-519")]
+    [InlineData(" 62719 - 519 ", "62719-519")]
+    public void Registration_numbers_are_written_the_way_epa_looks_them_up(string text, string expected)
+    {
+        Assert.True(PplsClient.TryNormalizeRegNo(text, out var regNo));
+        Assert.Equal(expected, regNo);
+    }
+
+    [Theory]
+    [InlineData("abc.pdf\n")]
+    [InlineData("abc.PDF\n")]
+    public void A_file_name_that_ends_in_a_line_feed_is_not_valid(string name)
+    {
+        Assert.False(PplsClient.IsValidLabelFileName(name));
+        Assert.False(CdmsClient.IsValidFileName(name));
+    }
+
+    [Fact]
+    public async Task The_restricted_use_and_not_active_warnings_follow_epas_answer()
+    {
+        Assert.Contains("\"rup_yn\":\"No\"", Milestone);
+        Assert.Contains("\"product_status\":\"Active\"", Milestone);
+        Assert.Contains("\"cancel_flag\":\"No\"", Milestone);
+        _handler.Json(PplsClient.ProductUri("62719-519").AbsoluteUri, Milestone);
+        _handler.Json(PplsClient.ProductUri("1-1").AbsoluteUri, Milestone.Replace("\"rup_yn\":\"No\"", "\"rup_yn\":\"Yes\""));
+        _handler.Json(PplsClient.ProductUri("2-2").AbsoluteUri, Milestone.Replace("\"product_status\":\"Active\"", "\"product_status\":\"Cancelled\""));
+        _handler.Json(PplsClient.ProductUri("3-3").AbsoluteUri, Milestone.Replace("\"cancel_flag\":\"No\"", "\"cancel_flag\":\"Yes\""));
+
+        var asSent = await _client.GetProductAsync("62719-519");
+        var restricted = await _client.GetProductAsync("1-1");
+        var cancelled = await _client.GetProductAsync("2-2");
+        var flagged = await _client.GetProductAsync("3-3");
+
+        Assert.False(asSent!.IsRestrictedUse);
+        Assert.False(asSent.IsNotActive);
+        Assert.True(restricted!.IsRestrictedUse);
+        Assert.False(restricted.IsNotActive);
+        Assert.True(cancelled!.IsNotActive);
+        Assert.True(flagged!.IsNotActive);
+        Assert.False(new PplsProduct().IsNotActive);
+    }
+
+    [Fact]
+    public async Task Download_all_says_which_labels_could_not_be_checked_with_epa()
+    {
+        const string file = "062719-00519-20210204.pdf";
+        _handler.Json(PplsClient.ProductUri("62719-519").AbsoluteUri, Milestone);
+        _handler.Bytes(PplsClient.LabelPdfUri(file).AbsoluteUri, Pdf);
+        List<CountyProduct> products = [new() { Name = "Milestone", EpaRegNo = "62719-519" }];
+        var online = await _library.DownloadAllLatestAsync(products);
+        File.SetLastWriteTimeUtc(_library.LabelPath(file), DateTime.UtcNow.AddDays(-6));
+        _handler.Offline = true;
+
+        var offline = await _library.DownloadAllLatestAsync(products);
+
+        Assert.Empty(online.NotChecked);
+        Assert.Equal(0, offline.Saved);
+        Assert.Equal(1, offline.AlreadySaved);
+        Assert.Empty(offline.Failed);
+        Assert.Equal("Milestone: Could not reach EPA. Check the internet connection.", Assert.Single(offline.NotChecked));
+        // The saved label is still kept: it is the best there is without a connection.
+        Assert.Equal(0, _library.RemoveUnusedDocuments(LabelLibrary.UnusedDocumentLifetime).Removed);
+    }
+
+    [Fact]
+    public async Task Download_all_keeps_every_saved_document_for_another_week_and_counts_a_shared_label_once()
+    {
+        _handler.Json(PplsClient.ProductUri("62719-519").AbsoluteUri, Milestone);
+        _handler.Bytes(PplsClient.LabelPdfUri("062719-00519-20210204.pdf").AbsoluteUri, Pdf);
+        _handler.Bytes(PplsClient.LabelPdfUri("older-label.pdf").AbsoluteUri, Pdf);
+        _handler.Bytes(CdmsClient.DocumentUri("mp77N004.pdf").AbsoluteUri, Pdf);
+        var olderLabel = await _library.EnsureLabelAsync("older-label.pdf");
+        var sheet = await _library.EnsureSdsAsync("mp77N004.pdf");
+        var longAgo = DateTime.UtcNow.AddDays(-8);
+        File.SetLastWriteTimeUtc(olderLabel, longAgo);
+        File.SetLastWriteTimeUtc(sheet, longAgo);
+        // Two county products sold under one registration share its label.
+        List<CountyProduct> products =
+        [
+            new() { Name = "Picloram 22K", EpaRegNo = "62719-519" },
+            new() { Name = "Triumph 22K", EpaRegNo = "62719-519" },
+        ];
+
+        var first = await _library.DownloadAllLatestAsync(products);
+        var second = await _library.DownloadAllLatestAsync(products);
+
+        Assert.Equal(1, first.Saved);
+        Assert.Equal(0, first.AlreadySaved);
+        Assert.Equal(2, first.OtherDocumentsKept);
+        Assert.Equal(1, second.AlreadySaved);
+        Assert.Equal(0, _library.RemoveUnusedDocuments(LabelLibrary.UnusedDocumentLifetime).Removed);
+        Assert.True(_library.IsSdsSaved("mp77N004.pdf"));
+    }
+
+    [Fact]
+    public async Task Download_all_that_is_stopped_has_still_kept_what_was_saved()
+    {
+        _handler.Bytes(CdmsClient.DocumentUri("mp77N004.pdf").AbsoluteUri, Pdf);
+        var sheet = await _library.EnsureSdsAsync("mp77N004.pdf");
+        File.SetLastWriteTimeUtc(sheet, DateTime.UtcNow.AddDays(-8));
+        using var stop = new CancellationTokenSource();
+        stop.Cancel();
+        List<CountyProduct> products = [new() { Name = "First", EpaRegNo = "62719-519" }];
+
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() => _library.DownloadAllLatestAsync(products, null, stop.Token));
+
+        Assert.Equal(0, _library.RemoveUnusedDocuments(LabelLibrary.UnusedDocumentLifetime).Removed);
+    }
+
+    [Fact]
+    public async Task A_cdms_choice_saved_by_an_earlier_version_with_no_documents_is_not_shown_as_having_none()
+    {
+        // v0.2.2 put a time on the entry it saved when a product was chosen, before its list was read.
+        await File.WriteAllTextAsync(SavedList, """{"FetchedAt":"2026-11-25T08:00:00-06:00","Product":{"Id":7885,"Name":"Milestone","IsUs":true},"Sheets":[],"Labels":[]}""");
+        _handler.Offline = true;
+
+        Assert.True((await _library.GetSavedSdsAsync(Matched))!.DocumentsNotFetched);
+        Assert.True((await _library.FindSdsAsync(Matched)).DocumentsNotFetched);
+    }
+
+    [Fact]
+    public async Task Download_all_can_be_stopped()
+    {
+        using var stop = new CancellationTokenSource();
+        _handler.Routes[PplsClient.ProductUri("62719-519").AbsoluteUri] = () =>
+        {
+            stop.Cancel();
+            return new HttpResponseMessage(HttpStatusCode.OK) { Content = new StringContent(Empty, Encoding.UTF8, "application/json") };
+        };
+        List<CountyProduct> products =
+        [
+            new() { Name = "First", EpaRegNo = "62719-519" },
+            new() { Name = "Second", EpaRegNo = "1-1" },
+        ];
+
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() => _library.DownloadAllLatestAsync(products, null, stop.Token));
+
+        Assert.DoesNotContain(PplsClient.ProductUri("1-1").AbsoluteUri, _handler.Requests);
+    }
+
+    [Fact]
+    public async Task A_slow_download_that_keeps_arriving_is_not_given_up()
+    {
+        const string file = "slow-label.pdf";
+        // 60 pieces with a pause before each: in all, several times as long as a download may go without anything arriving.
+        var body = new byte[240];
+        Pdf.CopyTo(body, 0);
+        _handler.Routes[PplsClient.LabelPdfUri(file).AbsoluteUri] = () =>
+            new HttpResponseMessage(HttpStatusCode.OK) { Content = new StreamContent(new TrickleBody(body, TimeSpan.FromMilliseconds(40))) };
+        var library = new LabelLibrary(_dir, _client, new HttpClient(_handler)) { DownloadStallTimeout = TimeSpan.FromMilliseconds(600) };
+        var started = System.Diagnostics.Stopwatch.StartNew();
+
+        var path = await library.EnsureLabelAsync(file);
+
+        Assert.True(started.Elapsed > TimeSpan.FromMilliseconds(1800), "The body arrived too fast to test the stall limit.");
+        Assert.Equal(body, await File.ReadAllBytesAsync(path));
+    }
+
+    [Fact]
+    public async Task A_download_that_keeps_arriving_past_the_overall_limit_is_given_up()
+    {
+        const string file = "endless-label.pdf";
+        var body = new byte[4000];
+        Pdf.CopyTo(body, 0);
+        _handler.Routes[PplsClient.LabelPdfUri(file).AbsoluteUri] = () =>
+            new HttpResponseMessage(HttpStatusCode.OK) { Content = new StreamContent(new TrickleBody(body, TimeSpan.FromMilliseconds(20))) };
+        var library = new LabelLibrary(_dir, _client, new HttpClient(_handler))
+        {
+            DownloadStallTimeout = TimeSpan.FromMilliseconds(400),
+            MaxDownloadTime = TimeSpan.FromMilliseconds(600),
+        };
+
+        await Assert.ThrowsAsync<TaskCanceledException>(() => library.EnsureLabelAsync(file));
+
+        Assert.False(library.IsLabelSaved(file));
+        Assert.Empty(Directory.GetFiles(Path.Combine(_dir, "labels")));
+    }
+
+    [Fact]
+    public async Task Two_downloads_of_the_same_document_at_once_both_succeed()
+    {
+        const string file = "shared-label.pdf";
+        _handler.Routes[PplsClient.LabelPdfUri(file).AbsoluteUri] = () =>
+            new HttpResponseMessage(HttpStatusCode.OK) { Content = new StreamContent(new TrickleBody(Pdf, TimeSpan.FromMilliseconds(10))) };
+
+        var paths = await Task.WhenAll(_library.EnsureLabelAsync(file), _library.EnsureLabelAsync(file));
+
+        Assert.Equal(paths[0], paths[1]);
+        Assert.Equal(Pdf, await File.ReadAllBytesAsync(paths[0]));
+        Assert.Equal(paths[0], Assert.Single(Directory.GetFiles(Path.Combine(_dir, "labels"))));
+    }
+
+    [Fact]
+    public async Task An_epa_product_answer_that_never_ends_or_never_arrives_is_a_failed_lookup()
+    {
+        var http = new HttpClient(_handler) { Timeout = TimeSpan.FromMilliseconds(250) };
+        var library = new LabelLibrary(_dir, new PplsClient(http), http);
+        var unending = new UnendingBody(stalls: false);
+        _handler.Routes[PplsClient.ProductUri("1-1").AbsoluteUri] = () => new HttpResponseMessage(HttpStatusCode.OK) { Content = new StreamContent(unending) };
+        _handler.Routes[PplsClient.ProductUri("2-2").AbsoluteUri] = () => new HttpResponseMessage(HttpStatusCode.OK) { Content = new StreamContent(new UnendingBody(stalls: true)) };
+
+        var tooLarge = await library.GetProductAsync("1-1");
+        var stalled = await library.GetProductAsync("2-2");
+
+        Assert.Null(tooLarge.Product);
+        Assert.Equal("EPA's answer for this product is too large to read.", tooLarge.Error);
+        Assert.InRange(unending.Served, 1, PplsClient.MaxProductBytes + 1);
+        Assert.Null(stalled.Product);
+        Assert.Equal("EPA's server took too long to answer.", stalled.Error);
+    }
+
+    [Fact]
+    public async Task Searches_that_never_arrive_are_given_up_at_the_timeout()
+    {
+        var http = new HttpClient(_handler) { Timeout = TimeSpan.FromMilliseconds(250) };
+        _handler.Routes[PplsClient.SearchUri("milestone").AbsoluteUri] = () => new HttpResponseMessage(HttpStatusCode.OK) { Content = new StreamContent(new UnendingBody(stalls: true)) };
+        _handler.Routes[CdmsClient.SearchUri("milestone").AbsoluteUri] = () => new HttpResponseMessage(HttpStatusCode.OK) { Content = new StreamContent(new UnendingBody(stalls: true)) };
+
+        await Assert.ThrowsAsync<TaskCanceledException>(() => new PplsClient(http).SearchByNameAsync("milestone"));
+        await Assert.ThrowsAsync<TaskCanceledException>(() => new CdmsClient(http).SearchAsync("milestone"));
+    }
+
+    [Fact]
+    public async Task Epas_answer_is_still_shown_when_it_cannot_be_saved_on_the_device()
+    {
+        _handler.Json(PplsClient.ProductUri("62719-519").AbsoluteUri, Milestone);
+        // A folder where the saved copy would go makes the save fail.
+        Directory.CreateDirectory(Path.Combine(_dir, "ppls", "62719-519.json"));
+
+        var lookup = await _library.GetProductAsync("62719-519");
+
+        Assert.Null(lookup.Error);
+        Assert.False(lookup.FromSavedCopy);
+        Assert.Equal("62719-519", lookup.Product!.EpaRegNo);
+        Assert.Empty(Directory.GetFiles(Path.Combine(_dir, "ppls")));
+    }
+
+    [Fact]
+    public async Task A_number_corrected_in_a_later_version_replaces_the_old_built_in_number_only_where_staff_left_it_alone()
+    {
+        // What an earlier v0.2.3+ would have saved if its list had different numbers for these four.
+        var old = SeedProducts.Create();
+        foreach (var name in new[] { "Loveland Makaze", "GLY Star Plus", "Diablo", "Valent Outrider" })
+        {
+            var product = old.Single(p => p.Name == name);
+            product.EpaRegNo = product.ListedRegNo = "1-1";
+        }
+        old.Single(p => p.Name == "Loveland Makaze").CdmsProductId = 42;
+        // Staff confirmed one, typed another number for one, and cleared one.
+        old.Single(p => p.Name == "GLY Star Plus").Confirmed = true;
+        old.Single(p => p.Name == "Diablo").EpaRegNo = "2-2";
+        old.Single(p => p.Name == "Valent Outrider").EpaRegNo = null;
+        await _library.SaveProductsAsync(old);
+
+        var loaded = await _library.LoadProductsAsync();
+        var reloaded = await new LabelLibrary(_dir, _client, new HttpClient(_handler)).LoadProductsAsync();
+
+        foreach (var list in new[] { loaded, reloaded })
+        {
+            var makaze = list.Single(p => p.Name == "Loveland Makaze");
+            Assert.Equal("34704-890", makaze.EpaRegNo);
+            Assert.Null(makaze.CdmsProductId);
+            Assert.Equal("1-1", list.Single(p => p.Name == "GLY Star Plus").EpaRegNo);
+            Assert.Equal("2-2", list.Single(p => p.Name == "Diablo").EpaRegNo);
+            Assert.Null(list.Single(p => p.Name == "Valent Outrider").EpaRegNo);
+            Assert.False(SeedProducts.ApplyListUpdates(list));
+        }
+    }
+
+    [Fact]
+    public async Task A_number_staff_cleared_stays_cleared()
+    {
+        var products = await _library.LoadProductsAsync();
+        products.Single(p => p.Name == "Loveland Rifle").EpaRegNo = null;
+        await _library.SaveProductsAsync(products);
+
+        var reloaded = await _library.LoadProductsAsync();
+
+        Assert.Null(reloaded.Single(p => p.Name == "Loveland Rifle").EpaRegNo);
+    }
+
+    [Fact]
+    public void The_unconfirmed_warning_can_tell_where_a_number_came_from()
+    {
+        var products = SeedProducts.Create();
+        var rifle = products.Single(p => p.Name == "Loveland Rifle");
+        var makaze = products.Single(p => p.Name == "Loveland Makaze");
+
+        Assert.Equal(SeedProducts.NumberOrigin.CountyList, SeedProducts.OriginOfNumber(rifle));
+        Assert.Equal(SeedProducts.NumberOrigin.NameMatch, SeedProducts.OriginOfNumber(makaze));
+        Assert.Equal(6, products.Count(p => SeedProducts.OriginOfNumber(p) == SeedProducts.NumberOrigin.CountyList));
+        Assert.Equal(19, products.Count(p => SeedProducts.OriginOfNumber(p) == SeedProducts.NumberOrigin.NameMatch));
+        makaze.EpaRegNo = "34704-889";
+        Assert.Equal(SeedProducts.NumberOrigin.EnteredOnDevice, SeedProducts.OriginOfNumber(makaze));
+    }
+
+    [Fact]
+    public async Task A_damaged_product_file_is_kept_aside_and_staff_are_told_once()
+    {
+        var file = Path.Combine(_dir, "products.json");
+        await File.WriteAllTextAsync(file, "{ not json");
+
+        var first = await _library.LoadProductsAsync();
+        var second = await _library.LoadProductsAsync();
+
+        Assert.Equal(34, first.Count);
+        Assert.Equal(34, second.Count);
+        Assert.Equal("{ not json", await File.ReadAllTextAsync(Path.Combine(_dir, "products.damaged.json")));
+        Assert.True(_library.TakeProductListWasDamaged());
+        Assert.False(_library.TakeProductListWasDamaged());
+        Assert.StartsWith("[", (await File.ReadAllTextAsync(file)).TrimStart());
+    }
+
+    [Fact]
+    public async Task Changes_to_two_products_at_the_same_moment_are_both_kept()
+    {
+        await _library.SaveProductsAsync(await _library.LoadProductsAsync());
+        var ids = (await _library.LoadProductsAsync()).Select(p => p.Id).ToList();
+
+        var results = await Task.WhenAll(ids.Select((id, i) => _library.UpdateProductAsync(id, p => p.CdmsProductId = i + 1)));
+
+        Assert.All(results, Assert.True);
+        var saved = await _library.LoadProductsAsync();
+        Assert.Equal(Enumerable.Range(1, ids.Count), ids.Select(id => saved.Single(p => p.Id == id).CdmsProductId!.Value));
+        Assert.False(await _library.UpdateProductAsync("no-such-product", _ => { }));
+        Assert.Empty(Directory.GetFiles(_dir, "*.tmp"));
+    }
+
+    [Fact]
+    public async Task A_cdms_product_chosen_without_a_connection_is_not_shown_as_having_no_documents()
+    {
+        var product = new CountyProduct { Name = "Milestone", CdmsProductId = 7885 };
+        await _library.RememberSdsMatchAsync(new CdmsProduct { Id = 7885, Name = "Milestone", IsUs = true });
+        _handler.Offline = true;
+
+        var saved = await _library.GetSavedSdsAsync(product);
+        var offline = await _library.FindSdsAsync(product);
+        _handler.Offline = false;
+        _handler.Json(DocumentListUrl, CdmsMilestoneDocuments);
+        var online = await _library.FindSdsAsync(product);
+        var savedAfterwards = await _library.GetSavedSdsAsync(product);
+
+        Assert.True(saved!.DocumentsNotFetched);
+        Assert.True(offline.DocumentsNotFetched);
+        Assert.NotNull(offline.Error);
+        Assert.False(online.DocumentsNotFetched);
+        Assert.Single(online.Sheets);
+        Assert.False(savedAfterwards!.DocumentsNotFetched);
+    }
+
+    [Fact]
+    public async Task Cdms_search_goes_on_to_the_next_text_when_the_first_finds_only_products_from_outside_the_us()
+    {
+        _handler.Json(CdmsClient.SearchUri("Corteva Milestone").AbsoluteUri,
+            """{"Lst":[{"Id":1,"Name":"Milestone CA","EPA":"","Manufacturer":"Corteva Canada","IsUs":false,"IsCanada":true}]}""");
+        _handler.Json(CdmsClient.SearchUri("Milestone").AbsoluteUri, CdmsMilestoneSearch);
+        _handler.Json(DocumentListUrl, CdmsMilestoneDocuments);
+
+        var matched = await _library.FindSdsAsync(new CountyProduct { Name = "Corteva Milestone", EpaRegNo = "62719-519" });
+        // With no US product under any of the texts, the first products found are still offered.
+        _handler.Json(CdmsClient.SearchUri("Milestone").AbsoluteUri, """{"Lst":[]}""");
+        var offered = await _library.FindSdsAsync(new CountyProduct { Name = "Corteva Milestone", EpaRegNo = "62719-519" });
+
+        Assert.Equal(7885, matched.Match!.Id);
+        Assert.Null(offered.Match);
+        Assert.Equal(1, Assert.Single(offered.Candidates).Id);
+    }
+
+    [Fact]
+    public void A_cdms_product_is_compared_with_the_county_products_number_or_its_parent()
+    {
+        var cdms = new CdmsProduct { Id = 1, EpaRegNo = "66222-141" };
+
+        Assert.True(CdmsClient.HasRegNo(cdms, "66222-141"));
+        Assert.True(CdmsClient.HasRegNo(cdms, "66222-141-81927"));
+        Assert.True(CdmsClient.HasRegNo(new CdmsProduct { EpaRegNo = "066222-00141" }, "66222-141"));
+        Assert.False(CdmsClient.HasRegNo(cdms, "66222-142"));
+        Assert.False(CdmsClient.HasRegNo(new CdmsProduct { EpaRegNo = "EXEMPT" }, "66222-141"));
+        Assert.False(CdmsClient.HasRegNo(cdms, null));
+    }
+
+    [Theory]
+    [InlineData("SDS", true)]
+    [InlineData("MSDS", true)]
+    [InlineData(" Safety Data Sheet ", true)]
+    [InlineData("Specimen Label", false)]
+    [InlineData(null, false)]
+    public void An_msds_is_a_safety_data_sheet_and_not_a_label(string? docType, bool isSheet)
+    {
+        var document = new CdmsDocument { FileName = "mp77N004.pdf", DocType = docType };
+
+        Assert.Equal(isSheet, document.IsSafetyDataSheet);
+        Assert.Equal(!isSheet, document.IsLabel);
+    }
+
+    [Fact]
+    public async Task A_saved_document_can_be_kept_and_can_be_removed_to_download_it_again()
+    {
+        _handler.Bytes(PplsClient.LabelPdfUri("open-label.pdf").AbsoluteUri, Pdf);
+        var path = await _library.EnsureLabelAsync("open-label.pdf");
+        File.SetLastWriteTimeUtc(path, DateTime.UtcNow.AddDays(-8));
+        var outside = Path.Combine(_dir, "products.json");
+        await _library.SaveProductsAsync(await _library.LoadProductsAsync());
+
+        // Open in the viewer: in use, however long ago it was opened.
+        _library.KeepDocument(path);
+        var removed = _library.RemoveUnusedDocuments(LabelLibrary.UnusedDocumentLifetime).Removed;
+
+        Assert.Equal(0, removed);
+        Assert.False(_library.ForgetDocument(outside));
+        Assert.True(File.Exists(outside));
+        Assert.True(_library.ForgetDocument(path));
+        Assert.False(_library.IsLabelSaved("open-label.pdf"));
+        await _library.EnsureLabelAsync("open-label.pdf");
+        Assert.Equal(2, _handler.Requests.Count(r => r == PplsClient.LabelPdfUri("open-label.pdf").AbsoluteUri));
+    }
+}
+
+/// <summary>A response body that arrives a few bytes at a time with a pause before each piece.</summary>
+internal sealed class TrickleBody(byte[] content, TimeSpan pause) : Stream
+{
+    private int _sent;
+
+    public override async ValueTask<int> ReadAsync(Memory<byte> buffer, CancellationToken cancellationToken = default)
+    {
+        if (_sent == content.Length)
+            return 0;
+        await Task.Delay(pause, cancellationToken);
+        var count = Math.Min(Math.Min(4, buffer.Length), content.Length - _sent);
+        content.AsMemory(_sent, count).CopyTo(buffer);
+        _sent += count;
+        return count;
+    }
+
+    public override Task<int> ReadAsync(byte[] buffer, int offset, int count, CancellationToken cancellationToken) =>
+        ReadAsync(buffer.AsMemory(offset, count), cancellationToken).AsTask();
+
+    public override int Read(byte[] buffer, int offset, int count) => throw new NotSupportedException();
+    public override bool CanRead => true;
+    public override bool CanSeek => false;
+    public override bool CanWrite => false;
+    public override long Length => throw new NotSupportedException();
+    public override long Position { get => throw new NotSupportedException(); set => throw new NotSupportedException(); }
+    public override void Flush() { }
+    public override long Seek(long offset, SeekOrigin origin) => throw new NotSupportedException();
+    public override void SetLength(long value) => throw new NotSupportedException();
+    public override void Write(byte[] buffer, int offset, int count) => throw new NotSupportedException();
 }

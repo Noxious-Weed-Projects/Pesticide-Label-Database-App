@@ -34,6 +34,14 @@ public sealed class CountyProduct
     /// <summary>The product in the CDMS Label Database whose labels and Safety Data Sheets are shown, once matched.</summary>
     public int? CdmsProductId { get; set; }
 
+    /// <summary>
+    /// The EPA number the built-in county list gave for this product when this device last took
+    /// the list (empty when it gave none). Null in a list saved before v0.2.3. It tells a number
+    /// that came with the app from one staff entered, so that a number corrected in a later
+    /// version of the app reaches the device and a number staff entered is left alone.
+    /// </summary>
+    public string? ListedRegNo { get; set; }
+
     [JsonIgnore]
     public bool HasRegNo => Source == LabelSource.Ppls && !string.IsNullOrWhiteSpace(EpaRegNo);
 }
@@ -98,6 +106,15 @@ public sealed class PplsProduct : IJsonOnDeserialized
     [JsonPropertyName("altbrandnames")] public List<PplsAltBrandName> AltBrandNames { get; set; } = [];
 
     [JsonIgnore] public bool IsRestrictedUse => string.Equals(RestrictedUse, "Yes", StringComparison.OrdinalIgnoreCase);
+
+    /// <summary>
+    /// True when EPA says the registration is cancelled, or gives a status other than Active.
+    /// An answer with no status at all says nothing either way.
+    /// </summary>
+    [JsonIgnore]
+    public bool IsNotActive =>
+        string.Equals(CancelFlag?.Trim(), "Yes", StringComparison.OrdinalIgnoreCase)
+        || (!string.IsNullOrWhiteSpace(ProductStatus) && !string.Equals(ProductStatus.Trim(), "Active", StringComparison.OrdinalIgnoreCase));
 
     /// <summary>Accepted label PDFs, newest first.</summary>
     [JsonIgnore]
@@ -167,7 +184,11 @@ public sealed class PplsLabelFile : IJsonOnDeserialized
 /// <summary>A CDMS product with its labels and Safety Data Sheets as saved on the device.</summary>
 public sealed class CachedSds : IJsonOnDeserialized
 {
-    public DateTimeOffset FetchedAt { get; set; }
+    /// <summary>
+    /// When the document list was last read from CDMS. Null when staff chose the product but its
+    /// list has not been read yet, so the empty lists do not mean that CDMS has no documents.
+    /// </summary>
+    public DateTimeOffset? FetchedAt { get; set; }
     public CdmsProduct? Product { get; set; }
     public List<CdmsDocument> Sheets { get; set; } = [];
 

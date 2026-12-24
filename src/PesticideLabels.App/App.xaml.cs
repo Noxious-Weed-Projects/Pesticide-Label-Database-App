@@ -10,6 +10,9 @@ public partial class App : Application
     public App()
     {
         InitializeComponent();
+        // The pages' colours are chosen for a light background; in the dark theme the green and
+        // grey text would be too faint to read outdoors.
+        UserAppTheme = AppTheme.Light;
     }
 
     protected override Window CreateWindow(IActivationState? activationState)

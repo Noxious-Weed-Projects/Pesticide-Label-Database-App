@@ -31,17 +31,21 @@ public sealed class CdmsDocument : IJsonOnDeserialized
     public int DocId { get; set; }
     public List<string> LanguageCodes { get; set; } = [];
 
+    /// <summary>CDMS types its sheets "SDS"; "MSDS" is the older name for the same document.</summary>
+    private bool IsSheetType =>
+        DocType?.Trim() is { } type
+        && (type.Equals("SDS", StringComparison.OrdinalIgnoreCase) || type.Equals("MSDS", StringComparison.OrdinalIgnoreCase)
+            || type.Contains("Safety Data Sheet", StringComparison.OrdinalIgnoreCase));
+
     [JsonIgnore]
-    public bool IsSafetyDataSheet =>
-        string.Equals(DocType?.Trim(), "SDS", StringComparison.OrdinalIgnoreCase) && CdmsClient.IsValidFileName(FileName);
+    public bool IsSafetyDataSheet => IsSheetType && CdmsClient.IsValidFileName(FileName);
 
     /// <summary>
     /// Anything that is not a Safety Data Sheet is label material: the specimen label, or a
     /// supplemental document such as a 24(c) registration or a 2(ee) recommendation.
     /// </summary>
     [JsonIgnore]
-    public bool IsLabel =>
-        !string.Equals(DocType?.Trim(), "SDS", StringComparison.OrdinalIgnoreCase) && CdmsClient.IsValidFileName(FileName);
+    public bool IsLabel => !IsSheetType && CdmsClient.IsValidFileName(FileName);
 
     /// <summary>The product's own label, as opposed to a supplemental document.</summary>
     [JsonIgnore]
@@ -72,7 +76,8 @@ public sealed partial class CdmsClient(HttpClient http)
     public const string SiteBase = "https://www.cdms.net/LabelsSDS/Home/";
     public const string DocumentBase = "https://www.cdms.net/ldat/";
 
-    [GeneratedRegex(@"^[A-Za-z0-9][A-Za-z0-9_\-]*\.pdf$", RegexOptions.IgnoreCase)]
+    // \z, not $: $ also matches before a line feed at the end of the name.
+    [GeneratedRegex(@"^[A-Za-z0-9][A-Za-z0-9_\-]*\.pdf\z", RegexOptions.IgnoreCase)]
     private static partial Regex FilePattern();
 
     public static bool IsValidFileName(string? fileName) =>
@@ -135,12 +140,24 @@ public sealed partial class CdmsClient(HttpClient http)
     private static bool SameRegNo(string? cdms, string wanted) =>
         PplsClient.TryNormalizeRegNo(cdms, out var normalized) && normalized == wanted;
 
+    /// <summary>
+    /// True when the EPA Reg. No. CDMS shows for its product is the county product's number or
+    /// its parent registration. False when the two differ, or when either has no usable number.
+    /// </summary>
+    public static bool HasRegNo(CdmsProduct cdms, string? regNo) =>
+        PplsClient.TryNormalizeRegNo(regNo, out var wanted)
+        && (SameRegNo(cdms.EpaRegNo, wanted) || (PplsClient.ParentRegNo(wanted) is { } parent && SameRegNo(cdms.EpaRegNo, parent)));
+
+    /// <summary>The largest product search answer read from CDMS, in bytes.</summary>
+    public const int MaxSearchBytes = 4 * 1024 * 1024;
+
     /// <summary>Products whose brand name contains the text. US products come first.</summary>
     public async Task<IReadOnlyList<CdmsProduct>> SearchAsync(string nameFragment, CancellationToken ct = default)
     {
         if (string.IsNullOrWhiteSpace(nameFragment))
             return [];
-        await using var stream = await http.GetStreamAsync(SearchUri(nameFragment), ct).ConfigureAwait(false);
+        await using var stream = await BoundedAnswer.ReadAsync(http, SearchUri(nameFragment), MaxSearchBytes,
+            "CDMS took too long to send its product list.", "CDMS's product list is too large to read.", ct).ConfigureAwait(false);
         var result = await JsonSerializer.DeserializeAsync(stream, CoreJson.Default.CdmsListCdmsProduct, ct).ConfigureAwait(false);
         return [.. (result?.Lst ?? []).Where(p => p.Id > 0).OrderByDescending(p => p.IsUs)];
     }
@@ -166,27 +183,8 @@ public sealed partial class CdmsClient(HttpClient http)
     /// <exception cref="IOException">The answer is larger than <see cref="MaxAnswerBytes"/>.</exception>
     public async Task<IReadOnlyList<CdmsDocument>> GetDocumentsAsync(int productId, CancellationToken ct = default)
     {
-        // One byte more than is accepted, to tell an answer of exactly the limit from a longer one.
-        var answer = new byte[MaxAnswerBytes + 1];
-        int length;
-        using var deadline = CancellationTokenSource.CreateLinkedTokenSource(ct);
-        deadline.CancelAfter(http.Timeout);
-        try
-        {
-            using var response = await http.GetAsync(DocumentListUri(productId), HttpCompletionOption.ResponseHeadersRead, deadline.Token).ConfigureAwait(false);
-            response.EnsureSuccessStatusCode();
-            await using var stream = await response.Content.ReadAsStreamAsync(deadline.Token).ConfigureAwait(false);
-            length = await stream.ReadAtLeastAsync(answer, answer.Length, throwOnEndOfStream: false, deadline.Token).ConfigureAwait(false);
-        }
-        catch (OperationCanceledException ex) when (deadline.IsCancellationRequested && !ct.IsCancellationRequested)
-        {
-            // Reported the way HttpClient reports its own timeout, which callers already treat as a failed request.
-            throw new TaskCanceledException("CDMS took too long to send its document list.", new TimeoutException(ex.Message, ex));
-        }
-        if (length > MaxAnswerBytes)
-            throw new IOException("CDMS's document list is too large to read.");
-
-        using var json = new MemoryStream(answer, 0, length, writable: false);
+        await using var json = await BoundedAnswer.ReadAsync(http, DocumentListUri(productId), MaxAnswerBytes,
+            "CDMS took too long to send its document list.", "CDMS's document list is too large to read.", ct).ConfigureAwait(false);
         var result = await JsonSerializer.DeserializeAsync(json, CoreJson.Default.CdmsListCdmsDocument, ct).ConfigureAwait(false);
         return Kept(result?.Lst ?? []);
     }
