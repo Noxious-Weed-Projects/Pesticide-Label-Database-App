@@ -10,9 +10,12 @@ public sealed class ProductsPage : ContentPage
     private readonly SearchBar _search = new() { Placeholder = "Search products or EPA Reg. No." };
     private readonly CollectionView _list = new() { SelectionMode = SelectionMode.None };
     private readonly Label _status = new() { FontSize = 13, TextColor = Palette.Muted, Padding = new Thickness(14, 6) };
-    private readonly Button _download = new() { Text = "Download all labels for offline use", Margin = new Thickness(14, 4, 14, 10) };
+    private readonly Button _download = new() { Text = DownloadText, Margin = new Thickness(14, 4, 14, 10) };
+    private const string DownloadText = "Download all labels for offline use";
+
     private List<CountyProduct> _products = [];
     private bool _downloading;
+    private CancellationTokenSource? _stopDownload;
 
     public ProductsPage()
     {
@@ -60,10 +63,25 @@ public sealed class ProductsPage : ContentPage
     protected override async void OnAppearing()
     {
         base.OnAppearing();
-        _products = await AppServices.Library.LoadProductsAsync();
+        try
+        {
+            _products = await AppServices.Library.LoadProductsAsync();
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+        {
+            _status.Text = $"The product list could not be read from this device ({ex.Message}). {PaperCopy.OnFailure}";
+            return;
+        }
         ApplyFilter();
         if (!_downloading)
             ShowCounts();
+        if (AppServices.Library.TakeProductListWasDamaged())
+        {
+            await DisplayAlertAsync("The product list was reset",
+                "The product list saved on this device could not be read, so the list that came with the app is shown instead. " +
+                "EPA numbers that were entered or confirmed on this device have to be checked against the containers again. " +
+                "The unreadable file was kept on the device as products.damaged.json.\n\n" + PaperCopy.Short, "OK");
+        }
     }
 
     private void ShowCounts()
@@ -74,6 +92,7 @@ public sealed class ProductsPage : ContentPage
         _status.Text = $"{_products.Count} products · {withNumber} with EPA labels · {needNumber} need a registration number · {noLabel} with no EPA label";
         if (Features.RemovesUnusedDocuments)
             _status.Text += "\n" + PaperCopy.Removal;
+        _status.Text += "\n" + AppServices.VersionText;
     }
 
     private void ApplyFilter()
@@ -99,28 +118,60 @@ public sealed class ProductsPage : ContentPage
     private async Task DownloadAllAsync()
     {
         if (_downloading)
+        {
+            // While it runs, the button stops the download.
+            _stopDownload?.Cancel();
             return;
+        }
         _downloading = true;
-        _download.IsEnabled = false;
+        _download.Text = "Stop the download";
+        using var stop = new CancellationTokenSource();
+        _stopDownload = stop;
         try
         {
             var progress = new Progress<DownloadProgress>(p =>
                 _status.Text = p.Current.Length > 0 ? $"Downloading {p.Done + 1} of {p.Total}: {p.Current}…" : "Finishing…");
-            var summary = await AppServices.Library.DownloadAllLatestAsync(_products, progress);
-
-            var message = $"{summary.Saved} label(s) downloaded, {summary.AlreadySaved} already on this device.";
-            if (summary.Failed.Count > 0)
-                message += $"\n\n{summary.Failed.Count} could not be downloaded:\n• " + string.Join("\n• ", summary.Failed);
-            if (Features.RemovesUnusedDocuments)
-                message += "\n\n" + PaperCopy.Removal;
-            message += "\n\n" + PaperCopy.Short;
-            await DisplayAlertAsync("Download finished", message, "OK");
+            var summary = await AppServices.Library.DownloadAllLatestAsync(_products, progress, stop.Token);
+            await DisplayAlertAsync("Download finished", Describe(summary), "OK");
+        }
+        catch (OperationCanceledException) when (stop.IsCancellationRequested)
+        {
+            await DisplayAlertAsync("Download stopped",
+                "The download was stopped before it finished. The labels saved so far stay on this device.\n\n" + PaperCopy.Short, "OK");
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+        {
+            await DisplayAlertAsync("Download failed", $"{ex.Message}\n\n{PaperCopy.OnFailure}", "OK");
         }
         finally
         {
+            _stopDownload = null;
             _downloading = false;
-            _download.IsEnabled = true;
+            _download.Text = DownloadText;
             ShowCounts();
         }
+    }
+
+    private string Describe(DownloadSummary summary)
+    {
+        var message = $"{summary.Saved} EPA label(s) downloaded, {summary.AlreadySaved} already on this device.";
+        if (summary.Failed.Count > 0)
+            message += $"\n\n{summary.Failed.Count} could not be downloaded:\n• " + string.Join("\n• ", summary.Failed);
+        if (summary.NotChecked.Count > 0)
+        {
+            message += $"\n\nEPA could not be asked about {summary.NotChecked.Count} product(s). The label saved on this device was kept, " +
+                       "but EPA may have accepted a newer one. Try again while connected:\n• " + string.Join("\n• ", summary.NotChecked);
+        }
+
+        var noEpaLabel = _products.Count(p => p.Source == LabelSource.NoEpaLabel);
+        message += "\n\n" + PaperCopy.NotInDownloadAll;
+        if (noEpaLabel > 0)
+            message += $" That includes everything for the {noEpaLabel} product(s) with no EPA label.";
+        if (summary.OtherDocumentsKept > 0 && Features.RemovesUnusedDocuments)
+            message += $" The {summary.OtherDocumentsKept} other document(s) already saved on this device were kept for another 7 days.";
+
+        if (Features.RemovesUnusedDocuments)
+            message += "\n\n" + PaperCopy.Removal;
+        return message + "\n\n" + PaperCopy.Short;
     }
 }

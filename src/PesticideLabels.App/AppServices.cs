@@ -8,7 +8,7 @@ public static class AppServices
     private static readonly Lazy<HttpClient> LazyHttp = new(() =>
     {
         var http = new HttpClient { Timeout = TimeSpan.FromSeconds(45) };
-        http.DefaultRequestHeaders.UserAgent.ParseAdd("RushCountyPesticideLabels/0.2.0");
+        http.DefaultRequestHeaders.UserAgent.ParseAdd($"RushCountyPesticideLabels/{AppInfo.Current.VersionString}");
         return http;
     });
 
@@ -20,6 +20,29 @@ public static class AppServices
     public static PplsClient Ppls => LazyPpls.Value;
     public static LabelLibrary Library => LazyLibrary.Value;
 
+    /// <summary>The version and build number of this install, for example "Version 0.2.3 (6)".</summary>
+    public static string VersionText => $"Version {AppInfo.Current.VersionString} ({AppInfo.Current.BuildString})";
+
+    /// <summary>The saved PDF the viewer is showing, if any. It is not removed as unused while it is open.</summary>
+    public static volatile string? DocumentInViewer;
+
+    /// <summary>
+    /// True when the device reports a connection to the internet. When it cannot tell, the answer
+    /// is false, so nothing that needs a connection to come back is removed.
+    /// </summary>
+    public static bool IsOnline()
+    {
+        try
+        {
+            return Connectivity.Current.NetworkAccess == NetworkAccess.Internet;
+        }
+        catch (Exception)
+        {
+            // The platform would not say (a missing permission, or no connectivity service).
+            return false;
+        }
+    }
+
     /// <summary>
     /// The cache folder for the page images the viewer draws from a saved PDF. An EPA label and a
     /// CDMS document can have the same file name, so the folder the PDF is saved in ("labels" or
@@ -30,17 +53,23 @@ public static class AppServices
         var savedIn = Path.GetFileName(Path.GetDirectoryName(pdfPath));
         if (string.IsNullOrEmpty(savedIn))
             throw new ArgumentException("The PDF is not in one of the library's folders.", nameof(pdfPath));
-        return Path.Combine(FileSystem.CacheDirectory, "pages", savedIn, Path.GetFileNameWithoutExtension(pdfPath));
+        // The whole file name, extension included: on a tablet "X.pdf" and "X.PDF" are two files.
+        return Path.Combine(FileSystem.CacheDirectory, "pages", savedIn, Path.GetFileName(pdfPath));
     }
 
     /// <summary>
     /// Frees storage on a tablet or phone: deletes the saved labels and Safety Data Sheets nobody
-    /// has opened for a week, and the page images drawn for the viewer from them.
+    /// has opened for a week, and the page images drawn for the viewer from them. Nothing is
+    /// deleted while the device has no connection, because a removed document needs one to come back.
     /// </summary>
     public static Task RemoveUnusedDocumentsAsync() => Task.Run(() =>
     {
         try
         {
+            if (!IsOnline())
+                return;
+            if (DocumentInViewer is { } open)
+                Library.KeepDocument(open);
             Library.RemoveUnusedDocuments(LabelLibrary.UnusedDocumentLifetime);
 
             // The page images are larger than the PDF they were drawn from.
@@ -65,7 +94,9 @@ public static class AppServices
                 }
                 foreach (var folder in Directory.EnumerateDirectories(savedIn))
                 {
-                    if (!isSaved(Path.GetFileName(folder) + ".pdf"))
+                    // The folder has the PDF's file name. Pages drawn by an earlier version are in a
+                    // folder without the ".pdf", which matches no saved file, so they are drawn again.
+                    if (!isSaved(Path.GetFileName(folder)))
                         Directory.Delete(folder, recursive: true);
                 }
             }
@@ -107,5 +138,7 @@ public static class PaperCopy
 
     public const string OnFailure = "Use your paper copy of the label.";
 
-    public const string Removal = "To save storage, a label or Safety Data Sheet that has not been opened for 7 days is removed from this device and needs the internet to open again.";
+    public const string Removal = "To save storage, a label or Safety Data Sheet that has not been opened for 7 days is removed from this device the next time the app is used with an internet connection, and needs the internet to open again.";
+
+    public const string NotInDownloadAll = "Safety Data Sheets and manufacturers' labels from CDMS are not part of this download. Open each one you need once while connected, and it is saved on this device.";
 }

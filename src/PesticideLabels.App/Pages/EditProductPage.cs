@@ -18,6 +18,7 @@ public sealed class EditProductPage : ContentPage
     private readonly VerticalStackLayout _results = new() { Spacing = 6 };
     private readonly VerticalStackLayout _regNoSection = new() { Spacing = 10 };
     private bool _loaded;
+    private bool _saving;
 
     public EditProductPage(string productId)
     {
@@ -46,7 +47,9 @@ public sealed class EditProductPage : ContentPage
         _regNoSection.Add(_searchStatus);
         _regNoSection.Add(_results);
 
-        Content = new ScrollView
+        var grid = new Grid { RowDefinitions = { new RowDefinition(GridLength.Auto), new RowDefinition(GridLength.Star) } };
+        grid.Add(new PaperBanner(), 0, 0);
+        grid.Add(new ScrollView
         {
             Content = new VerticalStackLayout
             {
@@ -60,7 +63,8 @@ public sealed class EditProductPage : ContentPage
                     save,
                 },
             },
-        };
+        }, 0, 1);
+        Content = grid;
     }
 
     protected override async void OnAppearing()
@@ -68,7 +72,16 @@ public sealed class EditProductPage : ContentPage
         base.OnAppearing();
         if (_loaded)
             return;
-        var product = (await AppServices.Library.LoadProductsAsync()).FirstOrDefault(p => p.Id == _productId);
+        CountyProduct? product;
+        try
+        {
+            product = (await AppServices.Library.LoadProductsAsync()).FirstOrDefault(p => p.Id == _productId);
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+        {
+            await DisplayAlertAsync("Could not read the product list", $"{ex.Message}\n\n{PaperCopy.OnFailure}", "OK");
+            product = null;
+        }
         if (product is null)
         {
             await Navigation.PopAsync();
@@ -106,9 +119,10 @@ public sealed class EditProductPage : ContentPage
             foreach (var hit in usable)
                 _results.Add(ResultButton(hit));
         }
-        catch (Exception ex) when (ex is HttpRequestException or TaskCanceledException or System.Text.Json.JsonException)
+        catch (Exception ex) when (ex is HttpRequestException or TaskCanceledException or System.Text.Json.JsonException or IOException)
         {
-            _searchStatus.Text = $"{LabelLibrary.Describe(ex)} You can still type the number from the container.";
+            // IOException: the connection dropped part-way through EPA's answer, or the answer was too large.
+            _searchStatus.Text = $"{LabelLibrary.Describe(ex)} You can still type the number from the container. {PaperCopy.OnFailure}";
         }
         finally
         {
@@ -134,37 +148,51 @@ public sealed class EditProductPage : ContentPage
 
     private async Task SaveAsync()
     {
-        var products = await AppServices.Library.LoadProductsAsync();
-        var product = products.FirstOrDefault(p => p.Id == _productId);
-        if (product is null)
+        if (_saving)
             return;
 
-        if (!_hasLabel.IsToggled)
-        {
-            product.Source = LabelSource.NoEpaLabel;
-            product.EpaRegNo = null;
-            product.Confirmed = false;
-            product.Note ??= "No EPA label. Use the paper label and SDS from the supplier.";
-        }
-        else
+        var hasLabel = _hasLabel.IsToggled;
+        var confirmed = _confirmed.IsChecked;
+        string? regNo = null;
+        if (hasLabel)
         {
             var text = _regNo.Text?.Trim() ?? "";
-            string? regNo = null;
             if (text.Length > 0 && !PplsClient.TryNormalizeRegNo(text, out regNo))
             {
                 await DisplayAlertAsync("Check the number",
                     "An EPA Reg. No. is two or three groups of digits joined by dashes, for example 62719-519 or 66222-141-81927.", "OK");
                 return;
             }
-            // The CDMS product was matched to the old number, so it has to be matched again.
-            if (!string.Equals(product.EpaRegNo, regNo, StringComparison.Ordinal))
-                product.CdmsProductId = null;
-            product.Source = LabelSource.Ppls;
-            product.EpaRegNo = regNo;
-            product.Confirmed = regNo is not null && _confirmed.IsChecked;
         }
 
-        await AppServices.Library.SaveProductsAsync(products);
+        _saving = true;
+        try
+        {
+            await AppServices.Library.UpdateProductAsync(_productId, product =>
+            {
+                if (!hasLabel)
+                {
+                    product.Source = LabelSource.NoEpaLabel;
+                    product.EpaRegNo = null;
+                    product.Confirmed = false;
+                    product.Note ??= "No EPA label. Use the paper label and SDS from the supplier.";
+                    return;
+                }
+                // The CDMS product was matched to the old number, so it has to be matched again.
+                if (!string.Equals(product.EpaRegNo, regNo, StringComparison.Ordinal))
+                    product.CdmsProductId = null;
+                product.Source = LabelSource.Ppls;
+                product.EpaRegNo = regNo;
+                product.Confirmed = regNo is not null && confirmed;
+            });
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+        {
+            _saving = false;
+            await DisplayAlertAsync("Could not save", $"{ex.Message}\n\n{PaperCopy.OnFailure}", "OK");
+            return;
+        }
+        // Still marked as saving: the page is closing, and a second tap must not close the one behind it too.
         await Navigation.PopAsync();
     }
 

@@ -489,3 +489,13 @@ $RECYCLE.BIN/
 # Local signing keys and build output
 signing/
 AppPackages/
+
+# Signing material, installers and scan reports, wherever they are put
+*.keystore
+*.jks
+*.apk
+*.aab
+*.msix
+*.cer
+*password*.txt
+CLAUDE-SECURITY-*/

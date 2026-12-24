@@ -59,29 +59,74 @@ public static class SeedProducts
         ["alligare-2-4-d", "aquaneat", "drexel-diuron-4l", "loveland-mad-dog", "loveland-rifle", "cornbelt-4-lb--amine"];
 
     /// <summary>
-    /// Brings a list saved by an earlier version up to the current county list: adds products
-    /// that are new to the list and fills in the EPA numbers the list gained. A number staff
-    /// entered or confirmed on the device is never replaced. Returns true if anything changed.
+    /// Brings a list saved on the device up to the current county list. Returns true if anything changed.
+    /// <list type="bullet">
+    /// <item>Products that are new to the list are added.</item>
+    /// <item>A number the list gained is filled in, once, in a list saved before v0.2.3.</item>
+    /// <item>A number this version of the app corrects replaces the old built-in number, as long
+    /// as staff have neither confirmed nor changed it on the device. The CDMS product matched
+    /// to the old number is forgotten with it.</item>
+    /// </list>
+    /// A number staff entered, cleared or confirmed on the device is never replaced.
     /// </summary>
     public static bool ApplyListUpdates(List<CountyProduct> saved)
     {
         var changed = false;
         var seed = Create();
-        foreach (var id in NumbersAddedToList)
+        foreach (var listed in seed)
         {
-            var product = saved.FirstOrDefault(p => p.Id == id);
-            if (product is { Source: LabelSource.Ppls, Confirmed: false } && string.IsNullOrWhiteSpace(product.EpaRegNo))
+            var product = saved.FirstOrDefault(p => p.Id == listed.Id);
+            if (product is null)
             {
-                product.EpaRegNo = seed.First(p => p.Id == id).EpaRegNo;
+                saved.Add(listed);
                 changed = true;
+                continue;
             }
-        }
-        foreach (var product in seed.Where(p => saved.All(s => s.Id != p.Id)))
-        {
-            saved.Add(product);
+
+            var listedNow = listed.EpaRegNo ?? "";
+            if (product.ListedRegNo == listedNow)
+                continue;
+
+            var untouched = product is { Source: LabelSource.Ppls, Confirmed: false };
+            if (product.ListedRegNo is null)
+            {
+                // Saved before the app kept track of the built-in numbers. The only numbers the
+                // list had gained by then are these, and they were blank on the device until now.
+                if (untouched && string.IsNullOrWhiteSpace(product.EpaRegNo) && NumbersAddedToList.Contains(product.Id))
+                    product.EpaRegNo = listed.EpaRegNo;
+            }
+            else if (untouched && listed.Source == LabelSource.Ppls && (product.EpaRegNo ?? "") == product.ListedRegNo)
+            {
+                // Still the number that came with the app, and this version of the app corrects it.
+                product.EpaRegNo = listed.EpaRegNo;
+                product.CdmsProductId = null;
+            }
+            product.ListedRegNo = listedNow;
             changed = true;
         }
         return changed;
+    }
+
+    /// <summary>Where the EPA number shown for a product came from.</summary>
+    public enum NumberOrigin
+    {
+        /// <summary>The department's chemical list gives this number for the product.</summary>
+        CountyList,
+
+        /// <summary>The number was found by looking the product's name up in EPA's records.</summary>
+        NameMatch,
+
+        /// <summary>Staff entered the number on this device.</summary>
+        EnteredOnDevice,
+    }
+
+    /// <summary>Where the product's current EPA number came from: the built-in list, or staff.</summary>
+    public static NumberOrigin OriginOfNumber(CountyProduct product)
+    {
+        var listed = Create().FirstOrDefault(p => p.Id == product.Id);
+        if (listed?.EpaRegNo is null || listed.EpaRegNo != product.EpaRegNo)
+            return NumberOrigin.EnteredOnDevice;
+        return NumbersAddedToList.Contains(product.Id) ? NumberOrigin.CountyList : NumberOrigin.NameMatch;
     }
 
     public static string MakeId(string name) =>
@@ -93,6 +138,7 @@ public static class SeedProducts
         Name = name,
         Source = LabelSource.Ppls,
         EpaRegNo = regNo,
+        ListedRegNo = regNo ?? "",
         SearchHint = hint ?? name,
     };
 
@@ -101,6 +147,7 @@ public static class SeedProducts
         Id = MakeId(name),
         Name = name,
         Source = LabelSource.NoEpaLabel,
+        ListedRegNo = "",
         SearchHint = name,
         Note = NoLabelNote,
     };

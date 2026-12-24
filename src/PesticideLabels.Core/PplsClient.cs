@@ -12,17 +12,29 @@ public sealed partial class PplsClient(HttpClient http)
     public const string ApiBase = "https://ordspub.epa.gov/ords/pesticides/cswu/";
     public const string LabelPdfBase = "https://www3.epa.gov/pesticides/chem_search/ppls/";
 
-    [GeneratedRegex(@"^\d{1,6}-\d{1,5}(-\d{1,6})?$")]
+    [GeneratedRegex(@"^\d{1,6}-\d{1,5}(-\d{1,6})?\z")]
     private static partial Regex RegNoPattern();
 
-    [GeneratedRegex(@"^[A-Za-z0-9][A-Za-z0-9_\-]*\.pdf$", RegexOptions.IgnoreCase)]
+    // \z, not $: $ also matches before a line feed at the end of the name.
+    [GeneratedRegex(@"^[A-Za-z0-9][A-Za-z0-9_\-]*\.pdf\z", RegexOptions.IgnoreCase)]
     private static partial Regex LabelFilePattern();
 
-    /// <summary>Trims and checks an EPA registration number (company-product or company-product-distributor).</summary>
+    /// <summary>
+    /// Checks an EPA registration number (company-product or company-product-distributor) and
+    /// writes it the way EPA's lookup expects: no spaces, plain hyphens and no leading zeros.
+    /// EPA's own label file names pad the parts with zeros (062719-00519), and its lookup finds
+    /// nothing under a padded number.
+    /// </summary>
     public static bool TryNormalizeRegNo(string? text, out string regNo)
     {
-        regNo = (text ?? "").Trim().Replace(" ", "").Replace('–', '-');
-        return RegNoPattern().IsMatch(regNo);
+        regNo = (text ?? "").Trim().Replace(" ", "");
+        // The dashes a phone keyboard, a spreadsheet or a web page may put in place of a hyphen.
+        foreach (var dash in (char[])['\u2010', '\u2011', '\u2012', '\u2013', '\u2014', '\u2212'])
+            regNo = regNo.Replace(dash, '-');
+        if (!RegNoPattern().IsMatch(regNo))
+            return false;
+        regNo = string.Join('-', regNo.Split('-').Select(part => part.TrimStart('0') is { Length: > 0 } trimmed ? trimmed : "0"));
+        return true;
     }
 
     /// <summary>
@@ -52,6 +64,12 @@ public sealed partial class PplsClient(HttpClient http)
         return new Uri($"{ApiBase}ProductSearch/partialprodsearch/v2/riname/{Uri.EscapeDataString(term)}");
     }
 
+    /// <summary>The largest product answer read from EPA, in bytes. A real one is a few kilobytes.</summary>
+    public const int MaxProductBytes = 4 * 1024 * 1024;
+
+    /// <summary>The largest name-search answer read from EPA, in bytes.</summary>
+    public const int MaxSearchBytes = 8 * 1024 * 1024;
+
     public static Uri ProductUri(string regNo) => new($"{ApiBase}ppls/{Uri.EscapeDataString(regNo)}");
 
     /// <summary>Finds products whose name contains the text. Active federal registrations come first.</summary>
@@ -59,7 +77,8 @@ public sealed partial class PplsClient(HttpClient http)
     {
         if (string.IsNullOrWhiteSpace(nameFragment))
             return [];
-        await using var stream = await http.GetStreamAsync(SearchUri(nameFragment), ct).ConfigureAwait(false);
+        await using var stream = await BoundedAnswer.ReadAsync(http, SearchUri(nameFragment), MaxSearchBytes,
+            "EPA took too long to send its search results.", "EPA's search results are too large to read. Search for a longer part of the name.", ct).ConfigureAwait(false);
         var result = await JsonSerializer.DeserializeAsync(stream, CoreJson.Default.PplsItemsPplsSearchHit, ct).ConfigureAwait(false);
         var hits = result?.Items ?? [];
         return [.. hits
@@ -88,7 +107,8 @@ public sealed partial class PplsClient(HttpClient http)
 
     private async Task<PplsProduct?> FetchAsync(string regNo, CancellationToken ct)
     {
-        await using var stream = await http.GetStreamAsync(ProductUri(regNo), ct).ConfigureAwait(false);
+        await using var stream = await BoundedAnswer.ReadAsync(http, ProductUri(regNo), MaxProductBytes,
+            "EPA took too long to send the product details.", "EPA's answer for this product is too large to read.", ct).ConfigureAwait(false);
         var result = await JsonSerializer.DeserializeAsync(stream, CoreJson.Default.PplsItemsPplsProduct, ct).ConfigureAwait(false);
         return result?.Items.FirstOrDefault();
     }
