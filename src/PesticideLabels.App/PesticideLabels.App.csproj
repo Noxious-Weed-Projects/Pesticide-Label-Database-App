@@ -21,7 +21,7 @@
 
 		<!-- Versions -->
 		<ApplicationDisplayVersion>0.2.3</ApplicationDisplayVersion>
-		<ApplicationVersion>6</ApplicationVersion>
+		<ApplicationVersion>7</ApplicationVersion>
 
 		<!-- Debug runs unpackaged from the build folder; Release builds the MSIX package. -->
 		<WindowsPackageType Condition="'$(Configuration)' == 'Debug'">None</WindowsPackageType>

@@ -8,7 +8,7 @@ public static class AppServices
     private static readonly Lazy<HttpClient> LazyHttp = new(() =>
     {
         var http = new HttpClient { Timeout = TimeSpan.FromSeconds(45) };
-        http.DefaultRequestHeaders.UserAgent.ParseAdd($"RushCountyPesticideLabels/{AppInfo.Current.VersionString}");
+        http.DefaultRequestHeaders.UserAgent.ParseAdd($"RushCountyPesticideLabels/{DisplayVersion}");
         return http;
     });
 
@@ -20,8 +20,11 @@ public static class AppServices
     public static PplsClient Ppls => LazyPpls.Value;
     public static LabelLibrary Library => LazyLibrary.Value;
 
-    /// <summary>The version and build number of this install, for example "Version 0.2.3 (6)".</summary>
-    public static string VersionText => $"Version {AppInfo.Current.VersionString} ({AppInfo.Current.BuildString})";
+    /// <summary>The three-part version, for example "0.2.3". Windows reports it with the build number as a fourth part.</summary>
+    public static string DisplayVersion => string.Join('.', AppInfo.Current.VersionString.Split('.').Take(3));
+
+    /// <summary>The version and build number of this install, for example "Version 0.2.3 (build 7)".</summary>
+    public static string VersionText => $"Version {DisplayVersion} (build {AppInfo.Current.BuildString})";
 
     /// <summary>The saved PDF the viewer is showing, if any. It is not removed as unused while it is open.</summary>
     public static volatile string? DocumentInViewer;
